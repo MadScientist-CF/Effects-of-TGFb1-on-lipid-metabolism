@@ -1,0 +1,1673 @@
+---
+title: "Lipids mass spec"
+author: "Nathan Rout-Pitt"
+date: "2026-08-04"
+output: html_document
+---
+```{r lipidomics analysis}
+# ============================================================
+# Lipidomics analysis:
+# Untreated versus TGFB1 within each genotype
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 1. Install and load packages
+# ------------------------------------------------------------
+
+required_packages <- c(
+  "tidyverse",
+  "readxl",
+  "janitor",
+  "rstatix",
+  "ggpubr",
+  "patchwork"
+)
+
+packages_to_install <- required_packages[
+  !required_packages %in% rownames(installed.packages())
+]
+
+if (length(packages_to_install) > 0) {
+  install.packages(packages_to_install)
+}
+
+install.packages("ggh4x")
+
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(rstatix)
+library(ggpubr)
+library(patchwork)
+library(dplyr)
+library(broom)
+library(ggh4x)
+
+```
+```{r data uploads}
+# ------------------------------------------------------------
+# 2. Set file paths
+# ------------------------------------------------------------
+
+setwd("G:/My Drive/CF/Projects/CFF grant/Lipids mass spec data in R/Data")
+
+# Change these to match your actual filenames.
+
+Raw_data <- "Raw_data.csv"
+metadata  <- "metadata.csv"
+
+
+# ------------------------------------------------------------
+# 3. Import data
+# ------------------------------------------------------------
+
+lipid_data <- read.csv(Raw_data) |>
+  clean_names()
+
+metadata <- read.csv(metadata) |>
+  clean_names()
+
+
+# Inspect the imported column names.
+
+names(lipid_data)
+names(metadata)
+
+head(lipid_data)
+head(metadata)
+```
+```{r check columns}
+# ------------------------------------------------------------
+# 4. Check required columns
+# ------------------------------------------------------------
+
+required_lipid_columns <- c(
+  "lipid_id",
+  "lipid_category",
+  "lipid_class"
+)
+
+required_metadata_columns <- c(
+  "sample_id",
+  "genotype",
+  "treatment"
+)
+
+missing_lipid_columns <- setdiff(
+  required_lipid_columns,
+  names(lipid_data)
+)
+
+missing_metadata_columns <- setdiff(
+  required_metadata_columns,
+  names(metadata)
+)
+
+if (length(missing_lipid_columns) > 0) {
+  stop(
+    "The lipid file is missing these columns: ",
+    paste(missing_lipid_columns, collapse = ", ")
+  )
+}
+
+if (length(missing_metadata_columns) > 0) {
+  stop(
+    "The metadata file is missing these columns: ",
+    paste(missing_metadata_columns, collapse = ", ")
+  )
+}
+```
+
+
+```{r clean etadata}
+# ------------------------------------------------------------
+# 5. Clean metadata
+# ------------------------------------------------------------
+
+metadata <- metadata |>
+  mutate(
+    sample_id = as.character(sample_id),
+    genotype = as.factor(genotype),
+    treatment = as.character(treatment)
+  )
+
+
+# Standardise common treatment spellings.
+
+metadata <- metadata |>
+  mutate(
+    treatment = case_when(
+      str_to_lower(treatment) %in%
+        c("untreated", "control", "no tgfb1", "no_tgfb1") ~
+        "Untreated",
+
+      str_to_lower(treatment) %in%
+        c("tgfb1", "tgf-b1", "tgfβ1", "tgf beta 1") ~
+        "TGFB1",
+
+      TRUE ~ treatment
+    ),
+    treatment = factor(
+      treatment,
+      levels = c("Untreated", "TGFB1")
+    )
+  )
+
+metadata <- metadata |>
+  mutate(
+    sample_id = sample_id |>
+      str_to_lower() |>
+      str_replace_all("\\+", "_") |>
+      str_replace_all("[^a-z0-9_]", "")
+  )
+
+# Check metadata.
+
+metadata |>
+  count(genotype, treatment)
+
+metadata |>
+  arrange(genotype, treatment, sample_id)
+
+```
+
+```{r identify sample columns}
+# ------------------------------------------------------------
+# 6. Identify sample columns in the lipid file
+# ------------------------------------------------------------
+
+annotation_columns <- c(
+  "lipid_id",
+  "lipid_category",
+  "lipid_class"
+)
+
+sample_columns <- setdiff(
+  names(lipid_data),
+  annotation_columns
+)
+
+sample_columns
+```
+
+```{r check names match}
+# ------------------------------------------------------------
+# 7. Check that sample names match metadata
+# ------------------------------------------------------------
+
+samples_in_abundance_not_metadata <- setdiff(
+  sample_columns,
+  metadata$sample_id
+)
+
+samples_in_metadata_not_abundance <- setdiff(
+  metadata$sample_id,
+  sample_columns
+)
+
+if (length(samples_in_abundance_not_metadata) > 0) {
+  warning(
+    "These samples occur in the abundance file but not the metadata: ",
+    paste(samples_in_abundance_not_metadata, collapse = ", ")
+  )
+}
+
+if (length(samples_in_metadata_not_abundance) > 0) {
+  warning(
+    "These samples occur in the metadata but not the abundance file: ",
+    paste(samples_in_metadata_not_abundance, collapse = ", ")
+  )
+}
+
+matched_samples <- intersect(
+  sample_columns,
+  metadata$sample_id
+)
+
+if (length(matched_samples) == 0) {
+  stop("No sample names match between the two files.")
+}
+
+message(
+  length(matched_samples),
+  " samples matched successfully."
+)
+
+
+# Keep only matched samples.
+
+metadata <- metadata |>
+  filter(sample_id %in% matched_samples)
+
+lipid_data <- lipid_data |>
+  select(
+    all_of(annotation_columns),
+    all_of(matched_samples)
+  )
+```
+```{r check lipid identifiers}
+# ------------------------------------------------------------
+# 8. Check lipid identifiers
+# ------------------------------------------------------------
+
+duplicate_lipids <- lipid_data |>
+  count(lipid_id) |>
+  filter(n > 1)
+
+if (nrow(duplicate_lipids) > 0) {
+  warning(
+    "Duplicate lipid IDs were found. Review duplicate_lipids."
+  )
+}
+
+duplicate_lipids
+```
+
+```{r convert abundance to numveric values}
+# ------------------------------------------------------------
+# 9. Convert abundance values to numeric
+# ------------------------------------------------------------
+
+lipid_data <- lipid_data |>
+  mutate(
+    across(
+      all_of(matched_samples),
+      ~ suppressWarnings(as.numeric(.x))
+    )
+  )
+
+
+# Check for missing values created during conversion.
+
+missing_summary <- lipid_data |>
+  summarise(
+    across(
+      all_of(matched_samples),
+      ~ sum(is.na(.x))
+    )
+  ) |>
+  pivot_longer(
+    everything(),
+    names_to = "sample_id",
+    values_to = "number_missing"
+  )
+
+missing_summary
+```
+
+```{r convert to wide format}
+# ------------------------------------------------------------
+# 10. Convert from wide to long format
+# ------------------------------------------------------------
+
+lipid_long <- lipid_data |>
+  pivot_longer(
+    cols = all_of(matched_samples),
+    names_to = "sample_id",
+    values_to = "abundance"
+  ) |>
+  left_join(
+    metadata,
+    by = "sample_id"
+  )
+
+
+# Check the long-format data.
+
+glimpse(lipid_long)
+
+lipid_long |>
+  count(genotype, treatment)
+```
+```{r basic abundance checks}
+# ------------------------------------------------------------
+# 11. Basic abundance checks
+# ------------------------------------------------------------
+
+sample_summary <- lipid_long |>
+  group_by(sample_id, genotype, treatment) |>
+  summarise(
+    total_abundance = sum(abundance, na.rm = TRUE),
+    median_abundance = median(abundance, na.rm = TRUE),
+    detected_lipids = sum(!is.na(abundance) & abundance > 0),
+    missing_lipids = sum(is.na(abundance)),
+    .groups = "drop"
+  )
+
+sample_summary
+
+
+# Plot total measured abundance per sample.
+
+ggplot(
+  sample_summary,
+  aes(
+    x = interaction(genotype, treatment),
+    y = total_abundance
+  )
+) +
+  geom_boxplot(
+    outlier.shape = NA
+  ) +
+  geom_jitter(
+    width = 0.12,
+    height = 0,
+    size = 3
+  ) +
+  labs(
+    title = "Total measured lipid abundance",
+    x = NULL,
+    y = "Total protein-normalised abundance"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+```{r calculate total abundance of each lipid}
+# ------------------------------------------------------------
+# 12. Calculate total abundance for each lipid class
+# ------------------------------------------------------------
+
+class_abundance <- lipid_long |>
+  group_by(
+    sample_id,
+    genotype,
+    treatment,
+    lipid_category,
+    lipid_class
+  ) |>
+  summarise(
+    class_abundance = sum(
+      abundance,
+      na.rm = TRUE
+    ),
+    number_of_species = n(),
+    number_detected = sum(
+      !is.na(abundance) & abundance > 0
+    ),
+    .groups = "drop"
+  )
+
+
+# Inspect the output.
+
+class_abundance |>
+  arrange(
+    lipid_category,
+    lipid_class,
+    genotype,
+    treatment
+  )
+
+
+# Save the class totals.
+
+write_csv(
+  class_abundance,
+  "class_abundance_by_sample.csv"
+)
+```
+
+```{r sumarise treatment groups}
+# ------------------------------------------------------------
+# 13. Summarise treatment groups
+# ------------------------------------------------------------
+
+class_group_summary <- class_abundance |>
+  group_by(
+    genotype,
+    treatment,
+    lipid_category,
+    lipid_class
+  ) |>
+  summarise(
+    n = n(),
+    mean = mean(class_abundance, na.rm = TRUE),
+    sd = sd(class_abundance, na.rm = TRUE),
+    sem = sd / sqrt(n),
+    median = median(class_abundance, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+class_group_summary
+```
+
+```{r plot lipid classes}
+# ------------------------------------------------------------
+# 14. Plot every lipid class
+# ------------------------------------------------------------
+
+class_plot <- ggplot(
+  class_abundance,
+  aes(
+    x = treatment,
+    y = class_abundance
+  )
+) +
+  geom_boxplot(
+    outlier.shape = NA,
+    width = 0.65
+  ) +
+  geom_jitter(
+    width = 0.12,
+    height = 0,
+    size = 2
+  ) +
+  facet_grid(
+    genotype ~ lipid_class,
+    scales = "free_y"
+  ) +
+  labs(
+    title = "Lipid-class abundance",
+    subtitle = "Untreated versus TGFB1 within each genotype",
+    x = NULL,
+    y = "Total protein-normalised abundance"
+  ) +
+  theme_classic() +
+  theme(
+    strip.text.x = element_text(
+      angle = 45,
+      hjust = 0
+    ),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+
+class_plot
+
+
+# Save the plot.
+
+ggsave(
+  filename = "all_lipid_classes_by_genotype.pdf",
+  plot = class_plot,
+  width = 18,
+  height = 9
+)
+```
+
+```{r plot phospholipids}
+# ------------------------------------------------------------
+# 15. Plot phospholipid class only
+# ------------------------------------------------------------
+
+# A. Keep phospholipid classes only
+
+phospholipid_data <- class_abundance |>
+  filter(lipid_category == "Phospholipid") |>
+  mutate(
+    genotype = factor(
+      genotype,
+      levels = c("WT", "Phe508del", "KO")
+    ),
+    treatment = factor(
+      treatment,
+      levels = c("Untreated", "TGFB1")
+    )
+  )
+
+
+# B. Rename Phospholipid classes
+
+phospholipid_data <- phospholipid_data |>
+  mutate(
+    lipid_class = recode(
+      lipid_class,
+      "bis(monoacylglycero)phosphate" = "BMP",
+      "Phosphatidic acid" = "PA",
+      "Phosphatidylcholine" = "PC",
+      "Phosphatidylethanolamine" = "PE",
+      "Phosphatidylserine" = "PS",
+      "Phosphatidylinositol" = "PI",
+      "Phosphatidylglycerol" = "PG",
+      "Lysophosphatidylcholine" = "LPC",
+      "Lysophosphatidylethanolamine" = "LPE",
+      "Lysophosphatidylinositol" = "LPI"
+    )
+  )
+
+# C. Create X-axis grouping
+
+phospholipid_data <- phospholipid_data |>
+  mutate(
+    group = factor(
+      paste(genotype, treatment, sep = "___"),
+      levels = c(
+        "WT___Untreated",
+        "WT___TGFB1",
+        "Phe508del___Untreated",
+        "Phe508del___TGFB1",
+        "KO___Untreated",
+        "KO___TGFB1"
+      )
+    )
+  )
+
+phospholipid_data <- phospholipid_data |>
+  mutate(
+    pair_id = str_remove(sample_id, "_tgfb1$")
+  )
+
+# D. Mean +/- SEM
+
+phospholipid_summary <- phospholipid_data |>
+  group_by(
+    lipid_class,
+    genotype,
+    treatment,
+    group
+  ) |>
+  summarise(
+    mean_abundance = mean(
+      class_abundance,
+      na.rm = TRUE
+    ),
+    sd = sd(
+      class_abundance,
+      na.rm = TRUE
+    ),
+    n = n(),
+    sem = sd / sqrt(n),
+    .groups = "drop"
+  )
+
+# E. Plot Phospholipids
+
+phospholipid_plot <- ggplot(
+  phospholipid_data,
+  aes(
+    x = group,
+    y = class_abundance,
+    colour = genotype
+  )
+) +
+
+  geom_boxplot(
+    aes(fill = genotype),
+    width = 0.55,
+    alpha = 0.15,
+    linewidth = 0.5,
+    outlier.shape = NA
+  ) +
+
+  geom_point(
+    position = position_jitter(
+      width = 0.08,
+      height = 0
+    ),
+    size = 2.2,
+    alpha = 0.9
+  ) +
+
+  geom_vline(
+    xintercept = c(2.5, 4.5),
+    linetype = "dashed",
+    linewidth = 0.35,
+    colour = "grey70"
+  ) +
+
+  facet_wrap(
+    ~ lipid_class,
+    scales = "free_y",
+    ncol = 4
+  ) +
+
+ scale_y_log10(
+    labels = scales::label_number(
+        scale_cut = scales::cut_short_scale()
+    )
+) +
+
+ scale_x_discrete(
+    labels = c(
+        "U","T",
+        "U","T",
+        "U","T"
+    )
+) +
+
+  scale_colour_manual(
+    values = c(
+      "WT" = "#2166AC",
+      "Phe508del" = "#D95F02",
+      "KO" = "#1B9E77"
+    )
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "WT" = "#2166AC",
+      "Phe508del" = "#D95F02",
+      "KO" = "#1B9E77"
+    )
+  ) +
+
+  labs(
+    x = NULL,
+    y = "pg/mg protein",
+    colour = "Genotype",
+    fill = "Genotype"
+  ) +
+
+  theme_classic(base_size = 10) +
+
+theme(
+
+  # Grey facet strips like the heatmap
+  strip.background = element_rect(
+     fill = "#E8E8E8",
+    colour = "black",
+    linewidth = 0.6
+  ),
+
+  strip.text = element_text(
+    face = "bold",
+    size = 9,
+    colour = "black",
+    margin = margin(2,2,2,2)
+  ),
+
+  # Border around each panel
+  panel.border = element_rect(
+    colour = "grey45",
+    fill = NA,
+    linewidth = 0.5
+  ),
+
+  panel.spacing = unit(0.7, "lines"),
+
+  axis.text.x = element_text(
+    size = 7,
+    colour = "black"
+  ),
+
+  axis.text.y = element_text(
+    size = 8,
+    colour = "black"
+  ),
+
+  axis.title.y = element_text(
+    size = 10,
+    face = "bold"
+  ),
+
+  legend.position = "bottom",
+  legend.title = element_blank()
+)
+
+phospholipid_plot
+
+```
+
+```{r plot Sphingolipids}
+# ------------------------------------------------------------
+# 15. Plot sphingolipid class only
+# ------------------------------------------------------------
+
+# A. Keep sphingolipid classes only
+
+Sphingolipid_data <- class_abundance |>
+  filter(lipid_category == "Sphingolipid") |>
+  mutate(
+    genotype = factor(
+      genotype,
+      levels = c("WT", "Phe508del", "KO")
+    ),
+    treatment = factor(
+      treatment,
+      levels = c("Untreated", "TGFB1")
+    )
+  )
+
+
+# B. Rename Sphingolipid classes
+
+Sphingolipid_data <- Sphingolipid_data |>
+  mutate(
+    lipid_class = recode(
+      lipid_class,
+      "Dihydroceramide" = "dhCer",
+      "Ceramide" = "Cer",
+      "Sphingomyelin" = "SM",
+      "Monohexosylceramide" = "MHC",
+      "Dihexosylceramide" = "DHC",
+      "Trihexosylceramide" = "THC",
+      "Ganglioside_GM3" = "GM3"
+    )
+  )
+
+# C. Create X-axis grouping
+
+Sphingolipid_data <- Sphingolipid_data |>
+  mutate(
+    group = factor(
+      paste(genotype, treatment, sep = "___"),
+      levels = c(
+        "WT___Untreated",
+        "WT___TGFB1",
+        "Phe508del___Untreated",
+        "Phe508del___TGFB1",
+        "KO___Untreated",
+        "KO___TGFB1"
+      )
+    )
+  )
+
+Sphingolipid_data <- Sphingolipid_data |>
+  mutate(
+    pair_id = str_remove(sample_id, "_tgfb1$")
+  )
+
+# D. Mean +/- SEM
+
+Sphingolipid_summary <- Sphingolipid_data |>
+  group_by(
+    lipid_class,
+    genotype,
+    treatment,
+    group
+  ) |>
+  summarise(
+    mean_abundance = mean(
+      class_abundance,
+      na.rm = TRUE
+    ),
+    sd = sd(
+      class_abundance,
+      na.rm = TRUE
+    ),
+    n = n(),
+    sem = sd / sqrt(n),
+    .groups = "drop"
+  )
+
+# E. Plot Sphingolipid
+
+Sphingolipid_plot <- ggplot(
+  Sphingolipid_data,
+  aes(
+    x = group,
+    y = class_abundance,
+    colour = genotype
+  )
+) +
+
+  geom_boxplot(
+    aes(fill = genotype),
+    width = 0.55,
+    alpha = 0.15,
+    linewidth = 0.5,
+    outlier.shape = NA
+  ) +
+
+  geom_point(
+    position = position_jitter(
+      width = 0.08,
+      height = 0
+    ),
+    size = 2.2,
+    alpha = 0.9
+  ) +
+
+  geom_vline(
+    xintercept = c(2.5, 4.5),
+    linetype = "dashed",
+    linewidth = 0.35,
+    colour = "grey70"
+  ) +
+
+  facet_wrap(
+    ~ lipid_class,
+    scales = "free_y",
+    ncol = 4
+  ) +
+
+ scale_y_log10(
+    labels = scales::label_number(
+        scale_cut = scales::cut_short_scale()
+    )
+) +
+
+ scale_x_discrete(
+    labels = c(
+        "U","T",
+        "U","T",
+        "U","T"
+    )
+) +
+
+  scale_colour_manual(
+    values = c(
+      "WT" = "#2166AC",
+      "Phe508del" = "#D95F02",
+      "KO" = "#1B9E77"
+    )
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "WT" = "#2166AC",
+      "Phe508del" = "#D95F02",
+      "KO" = "#1B9E77"
+    )
+  ) +
+
+  labs(
+    x = NULL,
+    y = "pg/mg protein",
+    colour = "Genotype",
+    fill = "Genotype"
+  ) +
+
+  theme_classic(base_size = 10) +
+
+theme(
+
+  # Grey facet strips like the heatmap
+  strip.background = element_rect(
+     fill = "#E8E8E8",
+    colour = "black",
+    linewidth = 0.6
+  ),
+
+  strip.text = element_text(
+    face = "bold",
+    size = 9,
+    colour = "black",
+    margin = margin(2,2,2,2)
+  ),
+
+  # Border around each panel
+  panel.border = element_rect(
+    colour = "grey45",
+    fill = NA,
+    linewidth = 0.5
+  ),
+
+  panel.spacing = unit(0.7, "lines"),
+
+  axis.text.x = element_text(
+    size = 7,
+    colour = "black"
+  ),
+
+  axis.text.y = element_text(
+    size = 8,
+    colour = "black"
+  ),
+
+  axis.title.y = element_text(
+    size = 10,
+    face = "bold"
+  ),
+
+  legend.position = "bottom",
+  legend.title = element_blank()
+)
+
+Sphingolipid_plot
+
+```
+
+```{r plot Sterol}
+# ------------------------------------------------------------
+# 15. Plot Sterol class only
+# ------------------------------------------------------------
+
+# A. Keep Sterol classes only
+
+Sterol_data <- class_abundance |>
+  filter(lipid_category == "Sterol") |>
+  mutate(
+    genotype = factor(
+      genotype,
+      levels = c("WT", "Phe508del", "KO")
+    ),
+    treatment = factor(
+      treatment,
+      levels = c("Untreated", "TGFB1")
+    )
+  )
+
+
+# B. Rename Sterol classes
+
+Sterol_data <- Sterol_data |>
+  mutate(
+    lipid_class = recode(
+      lipid_class,
+      "Free_cholesterol" = "Cholesterol",
+      "Cholesterol_ester" = "CE"
+    )
+  )
+
+# C. Create X-axis grouping
+
+Sterol_data <- Sterol_data |>
+  mutate(
+    group = factor(
+      paste(genotype, treatment, sep = "___"),
+      levels = c(
+        "WT___Untreated",
+        "WT___TGFB1",
+        "Phe508del___Untreated",
+        "Phe508del___TGFB1",
+        "KO___Untreated",
+        "KO___TGFB1"
+      )
+    )
+  )
+
+Sterol_data <- Sterol_data |>
+  mutate(
+    pair_id = str_remove(sample_id, "_tgfb1$")
+  )
+
+# D. Mean +/- SEM
+
+Sterol_summary <- Sterol_data |>
+  group_by(
+    lipid_class,
+    genotype,
+    treatment,
+    group
+  ) |>
+  summarise(
+    mean_abundance = mean(
+      class_abundance,
+      na.rm = TRUE
+    ),
+    sd = sd(
+      class_abundance,
+      na.rm = TRUE
+    ),
+    n = n(),
+    sem = sd / sqrt(n),
+    .groups = "drop"
+  )
+
+# E. Plot Sterol
+
+Sterol_plot <- ggplot(
+  Sterol_data,
+  aes(
+    x = group,
+    y = class_abundance,
+    colour = genotype
+  )
+) +
+
+  geom_boxplot(
+    aes(fill = genotype),
+    width = 0.55,
+    alpha = 0.15,
+    linewidth = 0.5,
+    outlier.shape = NA
+  ) +
+
+  geom_point(
+    position = position_jitter(
+      width = 0.08,
+      height = 0
+    ),
+    size = 2.2,
+    alpha = 0.9
+  ) +
+
+  geom_vline(
+    xintercept = c(2.5, 4.5),
+    linetype = "dashed",
+    linewidth = 0.35,
+    colour = "grey70"
+  ) +
+
+  facet_wrap(
+    ~ lipid_class,
+    scales = "free_y",
+    ncol = 4
+  ) +
+
+ scale_y_log10(
+    labels = scales::label_number(
+        scale_cut = scales::cut_short_scale()
+    )
+) +
+
+ scale_x_discrete(
+    labels = c(
+        "U","T",
+        "U","T",
+        "U","T"
+    )
+) +
+
+  scale_colour_manual(
+    values = c(
+      "WT" = "#2166AC",
+      "Phe508del" = "#D95F02",
+      "KO" = "#1B9E77"
+    )
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "WT" = "#2166AC",
+      "Phe508del" = "#D95F02",
+      "KO" = "#1B9E77"
+    )
+  ) +
+
+  labs(
+    x = NULL,
+    y = "pg/mg protein",
+    colour = "Genotype",
+    fill = "Genotype"
+  ) +
+
+  theme_classic(base_size = 10) +
+
+theme(
+
+  # Grey facet strips like the heatmap
+  strip.background = element_rect(
+     fill = "#E8E8E8",
+    colour = "black",
+    linewidth = 0.6
+  ),
+
+  strip.text = element_text(
+    face = "bold",
+    size = 9,
+    colour = "black",
+    margin = margin(2,2,2,2)
+  ),
+
+  # Border around each panel
+  panel.border = element_rect(
+    colour = "grey45",
+    fill = NA,
+    linewidth = 0.5
+  ),
+
+  panel.spacing = unit(0.7, "lines"),
+
+  axis.text.x = element_text(
+    size = 7,
+    colour = "black"
+  ),
+
+  axis.text.y = element_text(
+    size = 8,
+    colour = "black"
+  ),
+
+  axis.title.y = element_text(
+    size = 10,
+    face = "bold"
+  ),
+
+  legend.position = "bottom",
+  legend.title = element_blank()
+)
+
+Sterol_plot
+
+```
+
+
+```{r phospholipid-statistics}
+
+# ------------------------------------------------------------
+# Phospholipid statistics
+# Paired t-test: Untreated vs TGFB1 within each genotype
+# ------------------------------------------------------------
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+
+# 1. Create a pair ID from the sample name
+# e.g. wt_5207 and wt_5207_tgfb1 both become wt_5207
+
+phospholipid_stats_data <- phospholipid_data |>
+  mutate(
+    pair_id = str_remove(sample_id, "_tgfb1$")
+  ) |>
+  select(
+    genotype,
+    lipid_class,
+    pair_id,
+    treatment,
+    class_abundance
+  )
+
+
+# 2. Put untreated and TGFB1 values from each rat side-by-side
+
+phospholipid_paired <- phospholipid_stats_data |>
+  pivot_wider(
+    names_from = treatment,
+    values_from = class_abundance
+  )
+
+
+# Check that pairing is correct
+
+print(
+  phospholipid_paired,
+  n = Inf
+)
+
+
+# 3. Paired t-test for each lipid class within each genotype
+
+phospholipid_stats <- phospholipid_paired |>
+  group_by(
+    genotype,
+    lipid_class
+  ) |>
+  summarise(
+    untreated_mean = mean(Untreated, na.rm = TRUE),
+    tgfb1_mean = mean(TGFB1, na.rm = TRUE),
+
+    p_value = t.test(
+      Untreated,
+      TGFB1,
+      paired = TRUE
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+
+# 4. Add significance labels
+
+phospholipid_stats <- phospholipid_stats |>
+  mutate(
+    significance = case_when(
+      p_value < 0.001 ~ "***",
+      p_value < 0.01  ~ "**",
+      p_value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    )
+  )
+
+
+# 5. Display results
+
+print(
+  phospholipid_stats,
+  n = Inf
+)
+
+View(phospholipid_stats)
+
+```
+
+```{r Sphingolipid-statistics}
+
+# ------------------------------------------------------------
+# Sphingolipid statistics
+# Paired t-test: Untreated vs TGFB1 within each genotype
+# ------------------------------------------------------------
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+
+# 1. Create a pair ID from the sample name
+# e.g. wt_5207 and wt_5207_tgfb1 both become wt_5207
+
+Sphingolipid_stats_data <- Sphingolipid_data |>
+  mutate(
+    pair_id = str_remove(sample_id, "_tgfb1$")
+  ) |>
+  select(
+    genotype,
+    lipid_class,
+    pair_id,
+    treatment,
+    class_abundance
+  )
+
+
+# 2. Put untreated and TGFB1 values from each rat side-by-side
+
+Sphingolipid_paired <- Sphingolipid_stats_data |>
+  pivot_wider(
+    names_from = treatment,
+    values_from = class_abundance
+  )
+
+
+# Check that pairing is correct
+
+print(
+  Sphingolipid_paired,
+  n = Inf
+)
+
+
+# 3. Paired t-test for each lipid class within each genotype
+
+Sphingolipid_stats <- Sphingolipid_paired |>
+  group_by(
+    genotype,
+    lipid_class
+  ) |>
+  summarise(
+    untreated_mean = mean(Untreated, na.rm = TRUE),
+    tgfb1_mean = mean(TGFB1, na.rm = TRUE),
+
+    p_value = t.test(
+      Untreated,
+      TGFB1,
+      paired = TRUE
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+
+# 4. Add significance labels
+
+Sphingolipid_stats <- Sphingolipid_stats |>
+  mutate(
+    significance = case_when(
+      p_value < 0.001 ~ "***",
+      p_value < 0.01  ~ "**",
+      p_value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    )
+  )
+
+
+# 5. Display results
+
+print(
+  Sphingolipid_stats,
+  n = Inf
+)
+
+View(Sphingolipid_stats)
+
+```
+
+```{r Sterol-statistics}
+
+# ------------------------------------------------------------
+# Sterol statistics
+# Paired t-test: Untreated vs TGFB1 within each genotype
+# ------------------------------------------------------------
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+
+# 1. Create a pair ID from the sample name
+# e.g. wt_5207 and wt_5207_tgfb1 both become wt_5207
+
+Sterol_stats_data <- Sterol_data |>
+  mutate(
+    pair_id = str_remove(sample_id, "_tgfb1$")
+  ) |>
+  select(
+    genotype,
+    lipid_class,
+    pair_id,
+    treatment,
+    class_abundance
+  )
+
+
+# 2. Put untreated and TGFB1 values from each rat side-by-side
+
+Sterol_paired <- Sterol_stats_data |>
+  pivot_wider(
+    names_from = treatment,
+    values_from = class_abundance
+  )
+
+
+# Check that pairing is correct
+
+print(
+  Sterol_paired,
+  n = Inf
+)
+
+
+# 3. Paired t-test for each lipid class within each genotype
+
+Sterol_stats <- Sterol_paired |>
+  group_by(
+    genotype,
+    lipid_class
+  ) |>
+  summarise(
+    untreated_mean = mean(Untreated, na.rm = TRUE),
+    tgfb1_mean = mean(TGFB1, na.rm = TRUE),
+
+    p_value = t.test(
+      Untreated,
+      TGFB1,
+      paired = TRUE
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+
+# 4. Add significance labels
+
+Sterol_stats <- Sterol_stats |>
+  mutate(
+    significance = case_when(
+      p_value < 0.001 ~ "***",
+      p_value < 0.01  ~ "**",
+      p_value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    )
+  )
+
+
+# 5. Display results
+
+print(
+  Sterol_stats,
+  n = Inf
+)
+
+View(Sterol_stats)
+
+```
+
+
+
+```{r Prepare final figure}
+
+# ------------------------------------------------------------
+# Prepare significance labels for phospholipid figure
+# ------------------------------------------------------------
+
+stat_annotations <- phospholipid_stats |>
+  mutate(
+    x_position = case_when(
+      genotype == "WT" ~ 1.5,
+      genotype == "Phe508del" ~ 3.5,
+      genotype == "KO" ~ 5.5
+    )
+  )
+
+
+#Calculate sensible height
+
+y_positions <- phospholipid_data |>
+  group_by(
+    genotype,
+    lipid_class
+  ) |>
+  summarise(
+    y_position = max(
+      class_abundance,
+      na.rm = TRUE
+    ) * 1.20,
+    .groups = "drop"
+  )
+
+stat_annotations <- stat_annotations |>
+  left_join(
+    y_positions,
+    by = c(
+      "genotype",
+      "lipid_class"
+    )
+  )
+
+# just altering the Y a-axis for PS
+
+stat_annotations_sig <- stat_annotations |>
+  filter(p_value < 0.05) |>
+  mutate(
+    star_vjust = case_when(
+      lipid_class == "PS" & genotype == "KO" ~ 2.5,
+      TRUE ~ 0
+    )
+  )
+
+# Loweing star for PS
+
+stat_annotations <- stat_annotations |>
+  mutate(
+    y_position = case_when(
+      lipid_class == "PS" & genotype == "KO" ~ y_position * 0.92,
+      TRUE ~ y_position
+    )
+  )
+
+# Add labels to figure
+
+phospholipid_plot_stats <- phospholipid_plot +
+
+  # All significant labels except PS KO
+  geom_text(
+    data = stat_annotations_sig |>
+      filter(!(lipid_class == "PS" & genotype == "KO")),
+    aes(
+      x = x_position,
+      y = y_position,
+      label = significance
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "bold"
+  ) +
+
+  # PS KO separately, shifted downward
+  geom_text(
+    data = stat_annotations_sig |>
+      filter(lipid_class == "PS" & genotype == "KO"),
+    aes(
+      x = x_position,
+      y = y_position,
+      label = significance
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "bold",
+    vjust = 1
+  )
+
+phospholipid_plot_stats
+```
+
+```{r Prepare final figure Sphingolipid}
+
+# ------------------------------------------------------------
+# Prepare significance labels for Sphingolipid figure
+# ------------------------------------------------------------
+
+stat_annotations <- Sphingolipid_stats |>
+  mutate(
+    x_position = case_when(
+      genotype == "WT" ~ 1.5,
+      genotype == "Phe508del" ~ 3.5,
+      genotype == "KO" ~ 5.5
+    )
+  )
+
+
+# ------------------------------------------------------------
+# Calculate sensible height for significance labels
+# ------------------------------------------------------------
+
+y_positions <- Sphingolipid_data |>
+  group_by(
+    genotype,
+    lipid_class
+  ) |>
+  summarise(
+    y_position = max(
+      class_abundance,
+      na.rm = TRUE
+    ) * 1.20,
+    .groups = "drop"
+  )
+
+
+# ------------------------------------------------------------
+# Join y positions to statistics
+# ------------------------------------------------------------
+
+stat_annotations <- stat_annotations |>
+  left_join(
+    y_positions,
+    by = c(
+      "genotype",
+      "lipid_class"
+    )
+  )
+
+#-------------------------------------------------------------
+# just altering the Y a-axis for MHC
+#--------------------------------------------------------------
+  
+stat_annotations_sig <- stat_annotations |>
+  filter(p_value < 0.05) |>
+  mutate(
+    star_vjust = case_when(
+      lipid_class == "MHC" & genotype == "WT" ~ 2.5,
+      TRUE ~ 0
+    )
+  )
+
+#---------------------------------------------------------------
+# Loweing star for MHC
+#---------------------------------------------------------------
+
+stat_annotations <- stat_annotations |>
+  mutate(
+    y_position = case_when(
+      lipid_class == "MHC" & genotype == "WT" ~ y_position * 0.92,
+      TRUE ~ y_position
+    )
+  )
+# ------------------------------------------------------------
+# Keep significant results only
+# ------------------------------------------------------------
+
+stat_annotations_sig <- stat_annotations |>
+  filter(p_value < 0.05)
+
+
+# ------------------------------------------------------------
+# Add significance labels to figure
+# ------------------------------------------------------------
+
+Sphingolipid_plot_stats <- Sphingolipid_plot +
+  geom_text(
+    data = stat_annotations_sig,
+    aes(
+      x = x_position,
+      y = y_position,
+      label = significance
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "bold"
+  )
+
+
+# Display final figure
+Sphingolipid_plot_stats
+```
+
+
+```{r Prepare final figure Sterol}
+
+# ------------------------------------------------------------
+# Prepare significance labels for Sterol figure
+# ------------------------------------------------------------
+
+stat_annotations <- Sterol_stats |>
+  mutate(
+    x_position = case_when(
+      genotype == "WT" ~ 1.5,
+      genotype == "Phe508del" ~ 3.5,
+      genotype == "KO" ~ 5.5
+    )
+  )
+
+
+# ------------------------------------------------------------
+# Calculate sensible height for significance labels
+# ------------------------------------------------------------
+
+y_positions <- Sterol_data |>
+  group_by(
+    genotype,
+    lipid_class
+  ) |>
+  summarise(
+    y_position = max(
+      class_abundance,
+      na.rm = TRUE
+    ) * 1.20,
+    .groups = "drop"
+  )
+
+
+# ------------------------------------------------------------
+# Join y positions to statistics
+# ------------------------------------------------------------
+
+stat_annotations <- stat_annotations |>
+  left_join(
+    y_positions,
+    by = c(
+      "genotype",
+      "lipid_class"
+    )
+  )
+
+
+# ------------------------------------------------------------
+# Keep significant results only
+# ------------------------------------------------------------
+
+stat_annotations_sig <- stat_annotations |>
+  filter(p_value < 0.05)
+
+
+# ------------------------------------------------------------
+# Add significance labels to figure
+# ------------------------------------------------------------
+
+Sterol_plot_stats <- Sterol_plot +
+  geom_text(
+    data = stat_annotations_sig,
+    aes(
+      x = x_position,
+      y = y_position,
+      label = significance
+    ),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "bold"
+  )
+
+
+# Display final figure
+Sterol_plot_stats
+```
