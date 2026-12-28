@@ -1,0 +1,2847 @@
+---
+title: "RNAseq_lipid_analysis"
+author: "Nathan Rout-Pitt"
+date: "2026-07-22"
+output:
+  word_document: default
+  html_document: default
+---
+
+## 1. Load packages
+
+```{r setup, message=FALSE, warning=FALSE}
+
+## Load libraries
+library(DESeq2)
+library(here)
+library(ggplot2)
+library(fgsea)
+library(msigdbr)
+library(dplyr)
+library(flextable)
+library(officer)
+library(tidyr)
+library(tibble)
+library(pheatmap)
+```
+
+## 2. Import count data
+
+```{r import-counts}
+counts <- read.delim(
+  here("raw_data", "raw_counts.csv"),
+  row.names = 1,
+  check.names = FALSE
+)
+
+# Convert the count data frame to a matrix for DESeq2
+counts <- as.matrix(counts)
+```
+
+## 3. Import metadata
+
+```{r import-metadata}
+metadata_lines <- readLines(
+  here("raw_data", "metadata.csv")
+)
+
+# Remove quotation marks surrounding each complete line
+metadata_lines <- gsub('^"|"$', "", metadata_lines)
+
+metadata <- read.csv(
+  text = metadata_lines,
+  row.names = 1,
+  check.names = FALSE
+)
+```
+
+## 4. Match metadata to count data
+
+```{r match-samples}
+# Reorder metadata rows so they match the count matrix columns
+metadata <- metadata[colnames(counts), , drop = FALSE]
+
+# Check that sample names and order now match
+identical(colnames(counts), rownames(metadata))
+```
+
+
+## 5. Format metadata
+
+```{r format-metadata}
+# Rename metadata columns
+colnames(metadata) <- c("Genotype", "Treatment")
+
+# Set the desired genotype order
+metadata$Genotype <- factor(
+  metadata$Genotype,
+  levels = c("WT", "Phe508del", "KO")
+)
+
+# Set untreated as the reference treatment
+metadata$Treatment <- factor(
+  metadata$Treatment,
+  levels = c("Untreated", "TGFB1")
+)
+
+# Check the metadata structure
+str(metadata)
+
+# Confirm three samples per experimental group
+table(metadata$Genotype, metadata$Treatment)
+```
+
+## 6. Check imported data
+
+```{r data-checks}
+dim(counts)
+dim(metadata)
+
+class(counts)
+storage.mode(counts)
+
+head(counts[, 1:5])
+metadata
+```
+
+## 7. Filtering lowly expressed genes
+```{r filter lowly expressed genes}
+keep <- rowSums(counts >= 10) >= 3
+
+counts_filtered <- counts[keep, ]
+
+cat(
+  nrow(counts), "genes before filtering\n",
+  nrow(counts_filtered), "genes after filtering\n"
+)
+
+cat(
+  round(100 * nrow(counts_filtered) / nrow(counts), 1),
+  "% of genes retained\n"
+)
+```
+
+## 8. Create the DESeqDataSet
+```{r create DESeqDataSet}
+dds <- DESeqDataSetFromMatrix(
+    countData = counts_filtered,
+    colData = metadata,
+    design = ~ Genotype + Treatment + Genotype:Treatment
+)
+
+
+#Variance Stabilisation
+vsd <- vst(
+  dds,
+  blind = FALSE
+) 
+
+```
+
+## 9. Run the DESeq2 differential expression model
+```{r DESeq2 Differential expression model}
+dds <- DESeq(dds)
+resultsNames(dds) ## Show all model coefficients
+```
+
+
+##10.Extract TGFβ1 effects within each genotype
+```{r extract TGFB1 effects within each genotyps}
+## 1. TGFβ1 effect in WT
+## WT is the reference genotype, so this is the main treatment effect
+
+res_TGF_WT <- results(
+  dds,
+  name = "Treatment_TGFB1_vs_Untreated",
+  alpha = 0.05
+)
+
+summary(res_TGF_WT)
+
+
+## 2. TGFβ1 effect in Phe508del
+## Main TGFβ1 effect + Phe508del:TGFβ1 interaction
+
+res_TGF_Phe <- results(
+  dds,
+  contrast = list(
+    c(
+      "Treatment_TGFB1_vs_Untreated",
+      "GenotypePhe508del.TreatmentTGFB1"
+    )
+  ),
+  alpha = 0.05
+)
+
+summary(res_TGF_Phe)
+
+
+## 3. TGFβ1 effect in KO
+## Main TGFβ1 effect + KO:TGFβ1 interaction
+
+res_TGF_KO <- results(
+  dds,
+  contrast = list(
+    c(
+      "Treatment_TGFB1_vs_Untreated",
+      "GenotypeKO.TreatmentTGFB1"
+    )
+  ),
+  alpha = 0.05
+)
+
+summary(res_TGF_KO)
+
+
+## Order results by adjusted p-value
+
+res_TGF_WT_ordered <- res_TGF_WT[
+  order(res_TGF_WT$padj),
+]
+
+res_TGF_Phe_ordered <- res_TGF_Phe[
+  order(res_TGF_Phe$padj),
+]
+
+res_TGF_KO_ordered <- res_TGF_KO[
+  order(res_TGF_KO$padj),
+]
+
+head(res_TGF_WT_ordered)
+head(res_TGF_Phe_ordered)
+head(res_TGF_KO_ordered)
+```
+
+## 11. Obtain hallmark gene sets for rat
+```{r obtain hallmark gene sets for rat}
+hallmark_df <- msigdbr(
+  species = "Rattus norvegicus",
+  collection = "H"
+)
+
+hallmark_pathways <- split(
+  hallmark_df$gene_symbol,
+  hallmark_df$gs_name
+)
+
+length(hallmark_pathways)
+
+```
+
+## 12. Function to create ranked gene list from DESeq2 results
+```{r generate ranked gene list}
+make_ranked_list <- function(res_object) {
+
+  res_df <- as.data.frame(res_object)
+
+  res_df$Gene <- rownames(res_df)
+
+  res_df <- res_df[
+    !is.na(res_df$stat) &
+    !is.na(res_df$Gene) &
+    res_df$Gene != "",
+  ]
+
+  ## Keep one entry per gene symbol
+  res_df <- res_df[
+    order(abs(res_df$stat), decreasing = TRUE),
+  ]
+
+  res_df <- res_df[
+    !duplicated(res_df$Gene),
+  ]
+
+  ranks <- res_df$stat
+  names(ranks) <- res_df$Gene
+
+  sort(ranks, decreasing = TRUE)
+}
+```
+
+## 13. Create ranked lists for each genotype
+```{r Create ranked lists for each genotype}
+ranks_WT <- make_ranked_list(res_TGF_WT)
+
+ranks_Phe <- make_ranked_list(res_TGF_Phe)
+
+ranks_KO <- make_ranked_list(res_TGF_KO)
+```
+
+## 14. Check gene overlap
+```{r check gene overlap}
+length(intersect(
+  names(ranks_WT),
+  unique(hallmark_df$gene_symbol)
+))
+
+head(names(ranks_WT))
+
+```
+
+## 15. Run Hallmark GSEA separately for each genotype
+```{r run hallmark GSEA}
+fgsea_WT <- fgseaMultilevel(
+  pathways = hallmark_pathways,
+  stats = ranks_WT,
+  minSize = 15,
+  maxSize = 500
+)
+
+fgsea_Phe <- fgseaMultilevel(
+  pathways = hallmark_pathways,
+  stats = ranks_Phe,
+  minSize = 15,
+  maxSize = 500
+)
+
+fgsea_KO <- fgseaMultilevel(
+  pathways = hallmark_pathways,
+  stats = ranks_KO,
+  minSize = 15,
+  maxSize = 500
+)
+
+```
+
+## 16. Extract Hallmark EMT results
+```{r Extract EMT hallmarks}
+emt_hallmark_results <- dplyr::bind_rows(
+
+  as.data.frame(fgsea_WT) |>
+    dplyr::filter(
+      pathway == "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION"
+    ) |>
+    dplyr::mutate(Genotype = "WT"),
+
+  as.data.frame(fgsea_Phe) |>
+    dplyr::filter(
+      pathway == "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION"
+    ) |>
+    dplyr::mutate(Genotype = "Phe508del"),
+
+  as.data.frame(fgsea_KO) |>
+    dplyr::filter(
+      pathway == "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION"
+    ) |>
+    dplyr::mutate(Genotype = "CFTR-KO")
+) |>
+  dplyr::select(
+    Genotype,
+    NES,
+    pval,
+    padj,
+    size,
+    leadingEdge
+  )
+
+emt_hallmark_results
+
+emt_hallmark_summary <- emt_hallmark_results |>
+  dplyr::select(
+    Genotype,
+    NES,
+    pval,
+    padj,
+    size
+  )
+
+emt_hallmark_summary
+
+```
+## 17. Extract Lipid reactomes 
+```{r all reactome pathways}
+reactome_df <- msigdbr(
+  species = "Rattus norvegicus",
+  collection = "C2",
+  subcollection = "CP:REACTOME"
+)
+
+reactome_pathways <- split(
+  reactome_df$gene_symbol,
+  reactome_df$gs_name
+)
+
+fgsea_reactome_WT <- fgseaMultilevel(
+  pathways = reactome_pathways,
+  stats = ranks_WT,
+  minSize = 10,
+  maxSize = 500,
+  BPPARAM = BiocParallel::SerialParam()
+)
+
+fgsea_reactome_Phe <- fgseaMultilevel(
+  pathways = reactome_pathways,
+  stats = ranks_Phe,
+  minSize = 10,
+  maxSize = 500,
+  BPPARAM = BiocParallel::SerialParam()
+)
+
+fgsea_reactome_KO <- fgseaMultilevel(
+  pathways = reactome_pathways,
+  stats = ranks_KO,
+  minSize = 10,
+  maxSize = 500,
+  BPPARAM = BiocParallel::SerialParam()
+)
+
+
+# Extract just the lipid specific reactomes
+lipid_pattern <- paste(
+  c(
+    "LIPID",
+    "SPHINGO",
+    "CERAMIDE",
+    "GLYCOSPHINGO",
+    "PHOSPHOLIPID",
+    "GLYCEROPHOSPHOLIPID",
+    "PHOSPHATIDYL",
+    "CHOLESTEROL",
+    "FATTY_ACID",
+    "ACYLGLYCEROL",
+    "TRIACYLGLYCEROL",
+    "LIPOPROTEIN",
+    "EICOSANOID"
+  ),
+  collapse = "|"
+)
+
+reactome_lipid <- bind_rows(
+  as.data.frame(fgsea_reactome_WT) |>
+    mutate(Genotype = "WT"),
+
+  as.data.frame(fgsea_reactome_Phe) |>
+    mutate(Genotype = "Phe508del"),
+
+  as.data.frame(fgsea_reactome_KO) |>
+    mutate(Genotype = "CFTR-KO")
+) |>
+  filter(
+    grepl(
+      lipid_pattern,
+      pathway,
+      ignore.case = TRUE
+    )
+  ) |>
+  select(
+    Genotype,
+    pathway,
+    NES,
+    padj,
+    size,
+    leadingEdge
+  ) |>
+  arrange(Genotype, padj)
+
+## Boundaries on what to extract-can change this later
+reactome_lipid_summary <- reactome_lipid |>
+  group_by(pathway) |>
+  filter(
+    any(padj < 0.05) |
+    any(abs(NES) >= 1.3)
+  ) |>
+  ungroup()
+
+```
+
+
+## 18. Identify leading edge genes from reactomes
+```{r leading edge genes}
+core_lipid_reactomes <- c(
+  "REACTOME_BIOSYNTHESIS_OF_THE_N_GLYCAN_PRECURSOR_DOLICHOL_LIPID_LINKED_OLIGOSACCHARIDE_LLO_AND_TRANSFER_TO_A_NASCENT_PROTEIN",
+  "REACTOME_CHOLESTEROL_BIOSYNTHESIS",                                                                                          
+  "REACTOME_FATTY_ACID_METABOLISM",                                                                                             
+  "REACTOME_GLYCEROPHOSPHOLIPID_BIOSYNTHESIS",                                                                                  
+  "REACTOME_GLYCOSPHINGOLIPID_METABOLISM",                                                                                      
+  "REACTOME_METABOLISM_OF_LIPIDS",                                                                                              
+  "REACTOME_MITOCHONDRIAL_FATTY_ACID_BETA_OXIDATION",                                                                           
+  "REACTOME_NR1H3_NR1H2_REGULATE_GENE_EXPRESSION_LINKED_TO_CHOLESTEROL_TRANSPORT_AND_EFFLUX",                                   
+  "REACTOME_PEROXISOMAL_LIPID_METABOLISM",                                                                                      
+  "REACTOME_PHOSPHOLIPID_METABOLISM",                                                                                           
+  "REACTOME_PLASMA_LIPOPROTEIN_ASSEMBLY_REMODELING_AND_CLEARANCE",                                                              
+  "REACTOME_PLASMA_LIPOPROTEIN_CLEARANCE",                                                                                      
+  "REACTOME_REGULATION_OF_CHOLESTEROL_BIOSYNTHESIS_BY_SREBP_SREBF",                                                             
+  "REACTOME_REGULATION_OF_LIPID_METABOLISM_BY_PPARALPHA",                                                                       
+  "REACTOME_SPHINGOLIPID_METABOLISM"
+)
+
+## Extract one row per pathway, genotype and leading-edge gene
+leading_edge_long <- reactome_lipid |>
+  filter(pathway %in% core_lipid_reactomes) |>
+  select(
+    Genotype,
+    pathway,
+    NES,
+    padj,
+    leadingEdge
+  ) |>
+  unnest_longer(
+    leadingEdge,
+    values_to = "Gene"
+  )
+
+## Identify recurrent leading-edge genes
+
+##Because Reactome pathways overlap, some genes will occur in several pathways. That overlap is useful.
+leading_edge_frequency <- leading_edge_long |>
+  distinct(
+    Genotype,
+    pathway,
+    Gene
+  ) |>
+  count(
+    Gene,
+    name = "Pathway_count"
+  ) |>
+  arrange(desc(Pathway_count))
+
+leading_edge_frequency |>
+  slice_head(n = 30)
+
+leading_edge_summary <- leading_edge_long |>
+  distinct(
+    Genotype,
+    pathway,
+    Gene
+  ) |>
+  group_by(Gene) |>
+  summarise(
+    Pathway_count = n_distinct(pathway),
+    Genotype_count = n_distinct(Genotype),
+    .groups = "drop"
+  ) |>
+  arrange(
+    desc(Genotype_count),
+    desc(Pathway_count)
+  )
+```
+
+## Plots
+
+## 1. QC: Library sizes
+```{r Barplot for millions of reads}
+sample_order <- c(
+  "WT5207", "WT5227", "WT5290",
+  "WT5207TGF", "WT5227TGF", "WT5290TGF",
+  "Phe4632", "Phe4718", "Phe4731",
+  "Phe4632TGF", "Phe4718TGF", "Phe4731TGF",
+  "KO4672", "KOS11", "KOS52",
+  "KO4672TGF", "KOS11TGF", "KOS52TGF"
+)
+```
+
+
+```{r library-size-barplot, fig.width=10, fig.height=6}
+# Calculate the total number of reads assigned to genes in each sample
+library_sizes <- colSums(counts)
+
+# Create a plotting data frame
+library_size_df <- data.frame(
+  Sample = names(library_sizes),
+  LibrarySize = as.numeric(library_sizes),
+  Genotype = metadata[names(library_sizes), "Genotype"],
+  Treatment = metadata[names(library_sizes), "Treatment"]
+)
+
+# Order samples by genotype, treatment and sample name
+library_size_df <- library_size_df[
+  order(
+    library_size_df$Genotype,
+    library_size_df$Treatment,
+    library_size_df$Sample
+  ),
+]
+
+# Preserve this order in the graph
+library_size_df$Sample <- factor(
+  library_size_df$Sample,
+  levels = library_size_df$Sample
+)
+
+# Plot library sizes
+ggplot(
+  library_size_df,
+  aes(
+    x = Sample,
+    y = LibrarySize,
+    fill = Treatment
+  )
+) +
+  geom_col() +
+  facet_grid(
+    . ~ Genotype,
+    scales = "free_x",
+    space = "free_x"
+  ) +
+  scale_y_continuous(
+    labels = scales::label_number(
+      scale = 1e-6,
+      suffix = "M"
+    ),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    title = "RNA-seq library sizes",
+    x = NULL,
+    y = "Total assigned reads"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold")
+  )
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+
+## 2. QC: Number of detected genes per sample
+```{r Barplot for number of detected genes per sample}
+detected_genes <- colSums(counts > 0)
+
+barplot(
+  detected_genes,
+  las = 2,
+  ylab = "Detected genes",
+  main = "Genes detected per sample"
+)
+
+summary(colSums(counts))
+summary(colSums(counts > 0))
+```
+
+## 3. PCA plot
+```{r PCA plot}
+pca_data <- plotPCA(
+  vsd,
+  intgroup = c("Genotype", "Treatment"),
+  returnData = TRUE
+)
+
+percent_variance <- round(
+  100 * attr(pca_data, "percentVar")
+)
+
+ggplot(
+  pca_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    colour = Genotype,
+    shape = Treatment
+  )
+) +
+  geom_point(size = 4) +
+  ggrepel::geom_text_repel(
+  aes(label = name),
+  size = 3,
+  show.legend = FALSE,
+  max.overlaps = Inf
+) +
+  xlab(paste0("PC1: ", percent_variance[1], "% variance")) +
+  ylab(paste0("PC2: ", percent_variance[2], "% variance")) +
+  labs(
+    title = "Principal component analysis",
+    colour = "Genotype",
+    shape = "Treatment"
+  ) +
+  theme_classic()
+```
+
+## 4. Sample distance heatmap
+```{r sample distance heat map}
+## Calculate Euclidean distances between samples
+sampleDists <- dist(t(assay(vsd)))
+
+sampleDistMatrix <- as.matrix(sampleDists)
+
+rownames(sampleDistMatrix) <- colnames(vsd)
+colnames(sampleDistMatrix) <- colnames(vsd)
+
+pheatmap(
+  sampleDistMatrix,
+  clustering_distance_rows = sampleDists,
+  clustering_distance_cols = sampleDists,
+  main = "Sample-to-sample distances"
+)
+
+annotation <- as.data.frame(colData(vsd)[, c("Genotype", "Treatment")])
+
+sampleCor <- cor(assay(vsd))
+
+pheatmap(
+    sampleCor,
+    annotation_col = annotation,
+    annotation_row = annotation,
+    main = "Sample correlation"
+)
+```
+
+## 5. Sample correlation heatmap
+```{r sample correlation heatmap}
+sampleCor <- cor(
+    assay(vsd),
+    method = "pearson"
+)
+
+pheatmap(
+    sampleCor,
+    main = "Sample correlation",
+    display_numbers = FALSE
+)
+
+annotation <- as.data.frame(colData(vsd)[, c("Genotype", "Treatment")])
+
+pheatmap(
+    sampleCor,
+    annotation_col = annotation,
+    annotation_row = annotation,
+    main = "Sample correlation"
+)
+```
+
+## 6. Dispersion estimates
+```{r dispersion estimates}
+dds <- estimateSizeFactors(dds)
+dds <- estimateDispersions(dds)
+
+plotDispEsts(dds)
+```
+
+## 7. Create an EMT marker table
+```{r EMT marker table}
+## EMT marker genes
+
+emt_genes <- c(
+  "Cdh1",
+  "Epcam",
+  "Krt5",
+  "Krt14",
+  "Col17a1",
+
+  "Vim",
+  "Cdh2",
+  "Fn1",
+
+  "Snai1",
+  "Snai2",
+  "Zeb1",
+  "Zeb2",
+  "Twist1",
+
+  "Mmp2",
+  "Mmp9",
+  "Mmp14",
+
+  "Col1a1",
+  "Col3a1",
+  "Col4a1",
+  "Col4a5"
+)
+
+## Extract EMT genes
+emt_WT <- as.data.frame(res_TGF_WT[emt_genes, ])
+emt_Phe <- as.data.frame(res_TGF_Phe[emt_genes, ])
+emt_KO <- as.data.frame(res_TGF_KO[emt_genes, ])
+
+## Combine into one table
+emt_table <- data.frame(
+  Gene = emt_genes,
+
+  WT_log2FC = emt_WT$log2FoldChange,
+  WT_padj = emt_WT$padj,
+
+  Phe_log2FC = emt_Phe$log2FoldChange,
+  Phe_padj = emt_Phe$padj,
+
+  KO_log2FC = emt_KO$log2FoldChange,
+  KO_padj = emt_KO$padj
+)
+
+emt_table_round <- emt_table
+
+emt_table_round[,2:7] <-
+    round(emt_table_round[,2:7],3)
+
+emt_table_round
+
+write.csv(
+  emt_table,
+  "results/EMT_marker_table.csv",
+  row.names = FALSE
+)
+```
+
+
+## 8. EMT Heatmap
+```{r EMT heatmap}
+heat_data <- emt_table
+
+rownames(heat_data) <- heat_data$Gene
+
+heat_data <- as.matrix(
+  heat_data[, c(
+    "WT_log2FC",
+    "Phe_log2FC",
+    "KO_log2FC"
+  )]
+)
+
+colnames(heat_data) <- c(
+  "WT",
+  "Phe508del",
+  "CFTR-KO"
+)
+
+## Set a symmetrical colour range around zero
+max_abs_log2fc <- ceiling(max(abs(heat_data), na.rm = TRUE))
+
+heatmap_breaks <- seq(
+  -max_abs_log2fc,
+  max_abs_log2fc,
+  length.out = 102
+)
+
+pheatmap(
+  heat_data,
+
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+
+  color = colorRampPalette(
+    c("blue", "white", "red")
+  )(101),
+
+  breaks = seq(-4, 4, length.out = 102),
+  
+  display_numbers = TRUE,
+  number_format = "%.1f",
+  
+  border_color = "black",
+
+  angle_col = 0,
+
+  fontsize_row = 10,
+  fontsize_col = 11,
+
+  main = "Effect of TGFβ1 on EMT marker expression"
+)
+
+write.csv(
+  emt_table,
+  "results/EMT_heatmap.csv",
+  row.names = FALSE
+)
+```
+
+## 9. EMT hallmark table
+```{r EMT hallmark table}
+## Publication-ready EMT Hallmark table
+############################################################
+
+emt_table_pub <- emt_hallmark_results |>
+  dplyr::transmute(
+    Genotype,
+    `NES` = round(NES, 2),
+    `FDR` = signif(padj, 3),
+    `Genes in set` = size
+  )
+
+emt_table_pub <- emt_hallmark_summary |>
+  transmute(
+    Genotype,
+    `Normalised enrichment score` = round(NES, 2),
+    `FDR-adjusted p-value` = format(
+      padj,
+      scientific = TRUE,
+      digits = 2
+    ),
+    `Gene-set size` = size
+  )
+
+emt_table_pub
+
+emt_ft <- flextable(emt_table_pub) |>
+  theme_booktabs() |>
+  bold(part = "header") |>
+  align(
+    j = "Genotype",
+    align = "left",
+    part = "all"
+  ) |>
+  align(
+    j = c(
+      "Normalised enrichment score",
+      "FDR-adjusted p-value",
+      "Gene-set size"
+    ),
+    align = "center",
+    part = "all"
+  ) |>
+  autofit() |>
+  set_caption(
+    caption = "Hallmark epithelial–mesenchymal transition enrichment following TGFβ1 treatment."
+  )
+
+emt_ft
+
+doc <- read_docx()
+
+doc <- body_add_flextable(
+  x = doc,
+  value = emt_ft
+)
+
+print(
+  doc,
+  target = "Hallmark_EMT_enrichment_table.docx"
+)
+
+```
+
+## 10. EMT Enrichment plots
+```{r EMT enrichment plots}
+emt_pathway <- hallmark_pathways[[
+  "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION"
+]]
+
+## Wildtype
+plot_emt_WT <- plotEnrichment(
+  pathway = emt_pathway,
+  stats = ranks_WT
+) +
+  labs(
+    title = "Hallmark EMT enrichment: WT",
+    subtitle = "TGFβ1 versus untreated",
+    x = "Genes ranked by DESeq2 Wald statistic",
+    y = "Enrichment score"
+  ) +
+  theme_classic(base_size = 12)
+
+plot_emt_WT
+
+
+## Phe508del
+plot_emt_Phe <- plotEnrichment(
+  pathway = emt_pathway,
+  stats = ranks_Phe
+) +
+  labs(
+    title = "Hallmark EMT enrichment: Phe508del",
+    subtitle = "TGFβ1 versus untreated",
+    x = "Genes ranked by DESeq2 Wald statistic",
+    y = "Enrichment score"
+  ) +
+  theme_classic(base_size = 12)
+
+plot_emt_Phe
+
+## Knockout
+plot_emt_KO <- plotEnrichment(
+  pathway = emt_pathway,
+  stats = ranks_KO
+) +
+  labs(
+    title = "Hallmark EMT enrichment: CFTR-KO",
+    subtitle = "TGFβ1 versus untreated",
+    x = "Genes ranked by DESeq2 Wald statistic",
+    y = "Enrichment score"
+  ) +
+  theme_classic(base_size = 12)
+
+plot_emt_KO
+```
+
+## 11. Bargraph of EMT hallmarks
+```{r EMT hallmark bargraph}
+NES_plot <- emt_hallmark_summary
+
+
+library(ggplot2)
+
+ggplot(NES_plot,
+       aes(x = Genotype,
+           y = NES)) +
+
+  geom_col(
+    width = 0.7,
+    fill = "grey40"
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  labs(
+    x = NULL,
+    y = "Normalized Enrichment Score (NES)"
+  ) +
+
+  ylim(0, 3)
+
+
+## Add the NES values
+ggplot(NES_plot,
+       aes(Genotype, NES)) +
+
+  geom_col(
+    width = 0.7,
+    fill = "grey40"
+  ) +
+
+  geom_text(
+    aes(label = round(NES,2)),
+    vjust = -0.4,
+    size = 5
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  labs(
+    x = NULL,
+    y = "Normalized Enrichment Score"
+  ) +
+
+  ylim(0,3)
+```
+
+
+## 12. Assessing all other hallmarks (Other than EMT)
+```{r assessing all hallmarks}
+hallmark_summary <- dplyr::bind_rows(
+  as.data.frame(fgsea_WT) |>
+    dplyr::mutate(Genotype = "WT"),
+
+  as.data.frame(fgsea_Phe) |>
+    dplyr::mutate(Genotype = "Phe508del"),
+
+  as.data.frame(fgsea_KO) |>
+    dplyr::mutate(Genotype = "CFTR-KO")
+) |>
+  dplyr::filter(padj < 0.05) |>
+  dplyr::select(
+    Genotype,
+    pathway,
+    NES,
+    padj,
+    size
+  )
+
+hallmark_summary |>
+  dplyr::arrange(Genotype, dplyr::desc(abs(NES)))
+
+```
+
+
+## 13. Extracting just relevant hallmarks
+```{r relevant hallmarks}
+
+# Select pathways of interest
+selected_hallmarks <- c(
+  "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION",
+  "HALLMARK_TGF_BETA_SIGNALING",
+  "HALLMARK_INFLAMMATORY_RESPONSE",
+  "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+  "HALLMARK_IL6_JAK_STAT3_SIGNALING",
+  "HALLMARK_HYPOXIA",
+  "HALLMARK_REACTIVE_OXYGEN_SPECIES_PATHWAY",
+  "HALLMARK_FATTY_ACID_METABOLISM",
+  "HALLMARK_CHOLESTEROL_HOMEOSTASIS",
+  "HALLMARK_ADIPOGENESIS",
+  "HALLMARK_OXIDATIVE_PHOSPHORYLATION",
+  "HALLMARK_GLYCOLYSIS"
+)
+
+# Combine the three fgsea result tables
+hallmark_selected <- bind_rows(
+  as.data.frame(fgsea_WT) |>
+    mutate(Genotype = "WT"),
+
+  as.data.frame(fgsea_Phe) |>
+    mutate(Genotype = "Phe508del"),
+
+  as.data.frame(fgsea_KO) |>
+    mutate(Genotype = "CFTR-KO")
+) |>
+  filter(pathway %in% selected_hallmarks) |>
+  select(
+    Genotype,
+    pathway,
+    NES,
+    padj,
+    size
+  ) |>
+  mutate(
+    Pathway = recode(
+      pathway,
+
+      "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION" =
+        "Epithelial–mesenchymal transition",
+
+      "HALLMARK_TGF_BETA_SIGNALING" =
+        "TGFβ signalling",
+
+      "HALLMARK_INFLAMMATORY_RESPONSE" =
+        "Inflammatory response",
+
+      "HALLMARK_TNFA_SIGNALING_VIA_NFKB" =
+        "TNFα signalling via NF-κB",
+
+      "HALLMARK_IL6_JAK_STAT3_SIGNALING" =
+        "IL-6/JAK/STAT3 signalling",
+
+      "HALLMARK_HYPOXIA" =
+        "Hypoxia",
+
+      "HALLMARK_REACTIVE_OXYGEN_SPECIES_PATHWAY" =
+        "Reactive oxygen species pathway",
+
+      "HALLMARK_FATTY_ACID_METABOLISM" =
+        "Fatty acid metabolism",
+
+      "HALLMARK_CHOLESTEROL_HOMEOSTASIS" =
+        "Cholesterol homeostasis",
+
+      "HALLMARK_ADIPOGENESIS" =
+        "Adipogenesis",
+
+      "HALLMARK_OXIDATIVE_PHOSPHORYLATION" =
+        "Oxidative phosphorylation",
+
+      "HALLMARK_GLYCOLYSIS" =
+        "Glycolysis"
+    )
+  )
+
+hallmark_table <- hallmark_selected |>
+  mutate(
+    NES = round(NES, 2),
+    FDR = formatC(
+      padj,
+      format = "e",
+      digits = 2
+    )
+  ) |>
+  select(
+    Pathway,
+    Genotype,
+    NES,
+    FDR
+  ) |>
+  pivot_wider(
+    names_from = Genotype,
+    values_from = c(NES, FDR),
+    names_glue = "{Genotype}_{.value}"
+  ) |>
+  select(
+    Pathway,
+    WT_NES,
+    WT_FDR,
+    Phe508del_NES,
+    Phe508del_FDR,
+    `CFTR-KO_NES`,
+    `CFTR-KO_FDR`
+  )
+
+hallmark_ft <- flextable(hallmark_table) |>
+  theme_booktabs() |>
+  bold(part = "header") |>
+  align(
+    j = "Pathway",
+    align = "left",
+    part = "all"
+  ) |>
+  align(
+    j = 2:ncol(hallmark_table),
+    align = "center",
+    part = "all"
+  ) |>
+  autofit() |>
+  set_caption(
+    caption = paste(
+      "Selected Hallmark pathways altered following",
+      "TGFβ1 treatment."
+    )
+  )
+
+doc <- read_docx()
+
+doc <- body_add_flextable(
+  x = doc,
+  value = hallmark_ft
+)
+
+print(
+  doc,
+  target = "Selected_Hallmark_GSEA_table.docx"
+)
+
+## Create heatmap
+
+pathway_order <- c(
+  "Epithelial–mesenchymal transition",
+  "TGFβ signalling",
+  "Inflammatory response",
+  "TNFα signalling via NF-κB",
+  "IL-6/JAK/STAT3 signalling",
+  "Hypoxia",
+  "Reactive oxygen species pathway",
+  "Fatty acid metabolism",
+  "Cholesterol homeostasis",
+  "Adipogenesis",
+  "Oxidative phosphorylation",
+  "Glycolysis"
+)
+
+hallmark_heatmap <- hallmark_selected |>
+  select(
+    Pathway,
+    Genotype,
+    NES,
+    padj
+  ) |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c(
+        "WT",
+        "Phe508del",
+        "CFTR-KO"
+      )
+    ),
+
+    Pathway = factor(
+      Pathway,
+      levels = rev(pathway_order)
+    ),
+
+    Label = case_when(
+      padj < 0.001 ~ paste0(sprintf("%.2f", NES), "***"),
+      padj < 0.01  ~ paste0(sprintf("%.2f", NES), "**"),
+      padj < 0.05  ~ paste0(sprintf("%.2f", NES), "*"),
+      TRUE         ~ sprintf("%.2f", NES)
+    )
+  )
+
+hallmark_heatmap_plot <- ggplot(
+  hallmark_heatmap,
+  aes(
+    x = Genotype,
+    y = Pathway,
+    fill = NES
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.6
+  ) +
+  geom_text(
+    aes(label = Label),
+    size = 3.4
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = "NES"
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = paste(
+      "*FDR < 0.05;",
+      "**FDR < 0.01;",
+      "***FDR < 0.001"
+    )
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.x = element_text(
+      face = "bold"
+    ),
+    axis.text.y = element_text(
+      size = 10
+    ),
+    axis.ticks = element_blank(),
+    legend.position = "right",
+    plot.caption = element_text(
+      hjust = 0,
+      size = 9
+    )
+  )
+
+hallmark_heatmap_plot
+
+
+ggsave(
+  filename = "Selected_Hallmark_GSEA_heatmap.tiff",
+  plot = hallmark_heatmap_plot,
+  width = 7,
+  height = 5.5,
+  units = "in",
+  dpi = 600,
+  compression = "lzw"
+)
+```
+
+
+## 14. Lipid reactome heatmap
+```{r lipid reactome heatmap}
+selected_lipid_reactomes <- c(
+   "REACTOME_BIOSYNTHESIS_OF_THE_N_GLYCAN_PRECURSOR_DOLICHOL_LIPID_LINKED_OLIGOSACCHARIDE_LLO_AND_TRANSFER_TO_A_NASCENT_PROTEIN" =
+    "Dolichol-linked\nN-glycan biosynthesis",
+
+  "REACTOME_CHOLESTEROL_BIOSYNTHESIS" =
+    "Cholesterol biosynthesis",
+
+  "REACTOME_FATTY_ACID_METABOLISM" =
+    "Fatty acid metabolism",
+
+  "REACTOME_GLYCEROPHOSPHOLIPID_BIOSYNTHESIS" =
+    "Glycerophospholipid biosynthesis",
+
+  "REACTOME_GLYCOSPHINGOLIPID_METABOLISM" =
+    "Glycosphingolipid metabolism",
+
+  "REACTOME_METABOLISM_OF_LIPIDS" =
+    "Lipid metabolism",
+
+  "REACTOME_MITOCHONDRIAL_FATTY_ACID_BETA_OXIDATION" =
+    "Mitochondrial β-oxidation",
+
+  "REACTOME_NR1H3_NR1H2_REGULATE_GENE_EXPRESSION_LINKED_TO_CHOLESTEROL_TRANSPORT_AND_EFFLUX" =
+    "LXR signalling",
+
+  "REACTOME_PEROXISOMAL_LIPID_METABOLISM" =
+    "Peroxisomal lipid metabolism",
+
+  "REACTOME_PHOSPHOLIPID_METABOLISM" =
+    "Phospholipid metabolism",
+
+  "REACTOME_PLASMA_LIPOPROTEIN_ASSEMBLY_REMODELING_AND_CLEARANCE" =
+    "Lipoprotein metabolism",
+
+  "REACTOME_PLASMA_LIPOPROTEIN_CLEARANCE" =
+    "Lipoprotein clearance",
+
+  "REACTOME_REGULATION_OF_CHOLESTEROL_BIOSYNTHESIS_BY_SREBP_SREBF" =
+    "SREBP regulation",
+
+  "REACTOME_REGULATION_OF_LIPID_METABOLISM_BY_PPARALPHA" =
+    "PPARα lipid metabolism",
+
+  "REACTOME_SPHINGOLIPID_METABOLISM" =
+    "Sphingolipid metabolism"
+)
+
+reactome_heatmap <- reactome_lipid |>
+  filter(pathway %in% selected_lipid_reactomes) |>
+  mutate(
+    Pathway = gsub(
+      "_",
+      " ",
+      sub("^REACTOME_", "", pathway)
+    ),
+    Pathway = tools::toTitleCase(
+      tolower(Pathway)
+    ),
+    Genotype = factor(
+      Genotype,
+      levels = c(
+        "WT",
+        "Phe508del",
+        "CFTR-KO"
+      )
+    ),
+    Label = case_when(
+      padj < 0.001 ~ paste0(sprintf("%.2f", NES), "***"),
+      padj < 0.01  ~ paste0(sprintf("%.2f", NES), "**"),
+      padj < 0.05  ~ paste0(sprintf("%.2f", NES), "*"),
+      TRUE         ~ sprintf("%.2f", NES)
+    )
+  )
+
+reactome_heatmap <- reactome_heatmap |>
+  mutate(
+    Pathway = dplyr::recode(
+      Pathway,
+      "REACTOME_BIOSYNTHESIS_OF_THE_N_GLYCAN_PRECURSOR_DOLICHOL_LIPID_LINKED_OLIGOSACCHARIDE_LLO_AND_TRANSFER_TO_A_NASCENT_PROTEIN" =
+    "Dolichol-linked\nN-glycan biosynthesis",
+
+  "REACTOME_CHOLESTEROL_BIOSYNTHESIS" =
+    "Cholesterol biosynthesis",
+
+  "REACTOME_FATTY_ACID_METABOLISM" =
+    "Fatty acid metabolism",
+
+  "REACTOME_GLYCEROPHOSPHOLIPID_BIOSYNTHESIS" =
+    "Glycerophospholipid biosynthesis",
+
+  "REACTOME_GLYCOSPHINGOLIPID_METABOLISM" =
+    "Glycosphingolipid metabolism",
+
+  "REACTOME_METABOLISM_OF_LIPIDS" =
+    "Lipid metabolism",
+
+  "REACTOME_MITOCHONDRIAL_FATTY_ACID_BETA_OXIDATION" =
+    "Mitochondrial β-oxidation",
+
+  "REACTOME_NR1H3_NR1H2_REGULATE_GENE_EXPRESSION_LINKED_TO_CHOLESTEROL_TRANSPORT_AND_EFFLUX" =
+    "LXR signalling",
+
+  "REACTOME_PEROXISOMAL_LIPID_METABOLISM" =
+    "Peroxisomal lipid metabolism",
+
+  "REACTOME_PHOSPHOLIPID_METABOLISM" =
+    "Phospholipid metabolism",
+
+  "REACTOME_PLASMA_LIPOPROTEIN_ASSEMBLY_REMODELING_AND_CLEARANCE" =
+    "Lipoprotein metabolism",
+
+  "REACTOME_PLASMA_LIPOPROTEIN_CLEARANCE" =
+    "Lipoprotein clearance",
+
+  "REACTOME_REGULATION_OF_CHOLESTEROL_BIOSYNTHESIS_BY_SREBP_SREBF" =
+    "SREBP regulation",
+
+  "REACTOME_REGULATION_OF_LIPID_METABOLISM_BY_PPARALPHA" =
+    "PPARα lipid metabolism",
+
+  "REACTOME_SPHINGOLIPID_METABOLISM" =
+    "Sphingolipid metabolism"
+    )
+)
+
+ggplot(
+    reactome_heatmap,
+    aes(
+        x = Genotype,
+        y = Pathway,
+        fill = NES
+    )
+) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = Label), size = 3) +
+    scale_fill_gradient2(
+        low = "#2166AC",
+        mid = "white",
+        high = "#B2182B",
+        midpoint = 0
+    ) +
+    theme_classic()
+
+```
+
+## 15. Create leading edge tables
+
+```{r create treatment response tables}
+WT_gene_results <- as.data.frame(res_TGF_WT) |>
+  rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "WT",
+    log2FC = log2FoldChange,
+    gene_padj = padj
+  )
+
+Phe_gene_results <- as.data.frame(res_TGF_Phe) |>
+  rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "Phe508del",
+    log2FC = log2FoldChange,
+    gene_padj = padj
+  )
+
+KO_gene_results <- as.data.frame(res_TGF_KO) |>
+  rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "CFTR-KO",
+    log2FC = log2FoldChange,
+    gene_padj = padj
+  )
+
+gene_results_all <- bind_rows(
+  WT_gene_results,
+  Phe_gene_results,
+  KO_gene_results
+)
+
+# Join these to the leading-edge gene list:
+
+leading_edge_expression <- leading_edge_long |>
+  distinct(
+    Genotype,
+    Gene
+  ) |>
+  left_join(
+    gene_results_all,
+    by = c("Genotype", "Gene")
+  )
+
+# Select a smaller, more informative group of leading-edge genes
+top_leading_edge_genes <- leading_edge_summary |>
+  filter(
+    Pathway_count >= 2 |
+    Genotype_count >= 2
+  ) |>
+  inner_join(
+    gene_results_all |>
+      group_by(Gene) |>
+      summarise(
+        max_abs_log2FC = max(abs(log2FC), na.rm = TRUE),
+        min_padj = min(gene_padj, na.rm = TRUE),
+        .groups = "drop"
+      ),
+    by = "Gene"
+  ) |>
+  filter(
+    max_abs_log2FC >= 0.75
+  ) |>
+  arrange(
+    desc(Genotype_count),
+    desc(Pathway_count),
+    desc(max_abs_log2FC)
+  ) |>
+  slice_head(n = 30) |>
+  pull(Gene)
+
+# Then create the reduced plotting data
+leading_edge_heatmap_small <- gene_results_all |>
+  filter(Gene %in% top_leading_edge_genes) |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c(
+        "WT",
+        "Phe508del",
+        "CFTR-KO"
+      )
+    )
+  )
+
+#Then plot it without all the numbers
+leading_edge_gene_plot <- ggplot(
+  leading_edge_heatmap_small,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = subset(
+      leading_edge_heatmap_small,
+      gene_padj < 0.05
+    ),
+    shape = 21,
+    size = 1.6,
+    fill = "black"
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "Black dot indicates gene-level FDR < 0.05"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.x = element_text(
+      face = "bold"
+    ),
+    axis.text.y = element_text(
+      size = 8
+    ),
+    axis.ticks = element_blank(),
+    legend.position = "right"
+  )
+
+leading_edge_gene_plot
+
+```
+
+## 16. Sphingolipids table and heatmap
+```{r sphingolipid gene analysis}
+sphingolipid_genes <- c(
+  "Cers1",
+  "Cers2",
+  "Cers3",
+  "Cers4",
+  "Cers5",
+  "Cers6",
+
+  "Degs1",
+  "Degs2",
+
+  "Sgms1",
+  "Sgms2",
+  "Smpd1",
+  "Smpd2",
+  "Smpd3",
+  "Smpd4",
+
+  "Ugcg",
+  "Gba1",
+  "Gba2",
+
+  "B4galt5",
+  "B4galt6",
+
+  "St3gal5",
+
+  "Neu1",
+  "Neu2",
+  "Neu3",
+
+  "Asah1",
+  "Asah2",
+  "Acer1",
+  "Acer2",
+  "Acer3",
+
+  "Sphk1",
+  "Sphk2"
+)
+
+# Building the gene level result table
+WT_sphingo <- as.data.frame(res_TGF_WT) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "WT",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+Phe_sphingo <- as.data.frame(res_TGF_Phe) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "Phe508del",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+KO_sphingo <- as.data.frame(res_TGF_KO) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "CFTR-KO",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+sphingo_results <- bind_rows(
+  WT_sphingo,
+  Phe_sphingo,
+  KO_sphingo
+) |>
+  filter(Gene %in% sphingolipid_genes)
+
+# Define the genes in a logical order, ie by pathway
+sphingolipid_gene_order <- c(
+ "Cers1",
+  "Cers2",
+  "Cers3",
+  "Cers4",
+  "Cers5",
+  "Cers6",
+
+  "Degs1",
+  "Degs2",
+
+  "Sgms1",
+  "Sgms2",
+  "Smpd1",
+  "Smpd2",
+  "Smpd3",
+  "Smpd4",
+
+  "Ugcg",
+  "Gba1",
+  "Gba2",
+
+  "B4galt5",
+  "B4galt6",
+
+  "St3gal5",
+
+  "Neu1",
+  "Neu2",
+  "Neu3",
+
+  "Asah1",
+  "Asah2",
+  "Acer1",
+  "Acer2",
+  "Acer3",
+
+  "Sphk1",
+  "Sphk2"
+)
+
+#Prepare heatmap data
+sphingo_heatmap <- sphingo_results |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c("WT", "Phe508del", "CFTR-KO")
+    ),
+    Gene = factor(
+      Gene,
+      levels = rev(sphingolipid_gene_order)
+    ),
+    Significant = !is.na(padj) & padj < 0.05
+  )
+
+#Plot the heatmap
+sphingo_heatmap_plot <- ggplot(
+  sphingo_heatmap,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = subset(
+      sphingo_heatmap,
+      Significant
+    ),
+    shape = 21,
+    size = 1.6,
+    fill = "black"
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "Black dot indicates gene-level FDR < 0.05"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.x = element_text(face = "bold"),
+    axis.text.y = element_text(size = 8),
+    axis.ticks = element_blank(),
+    legend.position = "right"
+  )
+
+sphingo_heatmap_plot
+
+
+# Create gene annotations for heatmap
+sphingolipid_annotation <- tibble::tribble(
+  ~Gene,      ~Group,
+
+  "Cers1",    "Ceramide synthases",
+  "Cers2",    "Ceramide synthases",
+  "Cers3",    "Ceramide synthases",
+  "Cers4",    "Ceramide synthases",
+  "Cers5",    "Ceramide synthases",
+  "Cers6",    "Ceramide synthases",
+
+  "Degs1",    "Dihydroceramide → ceramide",
+  "Degs2",    "Dihydroceramide → ceramide",
+
+  "Sgms1",    "Sphingomyelin metabolism",
+  "Sgms2",    "Sphingomyelin metabolism",
+  "Smpd1",    "Sphingomyelin metabolism",
+  "Smpd2",    "Sphingomyelin metabolism",
+  "Smpd3",    "Sphingomyelin metabolism",
+  "Smpd4",    "Sphingomyelin metabolism",
+
+  "Ugcg",     "Glucosylceramide metabolism",
+  "Gba1",     "Glucosylceramide metabolism",
+  "Gba2",     "Glucosylceramide metabolism",
+
+  "B4galt5",  "Lactosylceramide synthesis",
+  "B4galt6",  "Lactosylceramide synthesis",
+
+  "St3gal5",  "GM3 synthesis",
+
+  "Neu1",     "Ganglioside degradation",
+  "Neu2",     "Ganglioside degradation",
+  "Neu3",     "Ganglioside degradation",
+
+  "Asah1",    "Ceramide → sphingosine",
+  "Asah2",    "Ceramide → sphingosine",
+  "Acer1",    "Ceramide → sphingosine",
+  "Acer2",    "Ceramide → sphingosine",
+  "Acer3",    "Ceramide → sphingosine",
+
+  "Sphk1",    "Sphingosine → S1P",
+  "Sphk2",    "Sphingosine → S1P"
+)
+
+#Set the group order
+sphingolipid_group_order <- c(
+  "Ceramide synthases",
+  "Dihydroceramide → ceramide",
+  "Sphingomyelin metabolism",
+  "Glucosylceramide metabolism",
+  "Lactosylceramide synthesis",
+  "GM3 synthesis",
+  "Ganglioside degradation",
+  "Ceramide → sphingosine",
+  "Sphingosine → S1P"
+)
+
+#Set the gene order
+sphingolipid_gene_order <- c(
+  "Cers1",
+  "Cers2",
+  "Cers3",
+  "Cers4",
+  "Cers5",
+  "Cers6",
+
+  "Degs1",
+  "Degs2",
+
+  "Sgms1",
+  "Sgms2",
+  "Smpd1",
+  "Smpd2",
+  "Smpd3",
+  "Smpd4",
+
+  "Ugcg",
+  "Gba1",
+  "Gba2",
+
+  "B4galt5",
+  "B4galt6",
+
+  "St3gal5",
+
+  "Neu1",
+  "Neu2",
+  "Neu3",
+
+  "Asah1",
+  "Asah2",
+  "Acer1",
+  "Acer2",
+  "Acer3",
+
+  "Sphk1",
+  "Sphk2"
+)
+
+#Join the annotation data to the heatmap data
+sphingo_heatmap <- sphingo_results |>
+  filter(Gene %in% sphingolipid_gene_order) |>
+  left_join(
+    sphingolipid_annotation,
+    by = "Gene"
+  ) |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c("WT", "Phe508del", "CFTR-KO")
+    ),
+
+    Group = factor(
+      Group,
+      levels = sphingolipid_group_order
+    ),
+
+    Gene = factor(
+      Gene,
+      levels = rev(sphingolipid_gene_order)
+    ),
+
+    Significant = !is.na(padj) & padj < 0.05
+  )
+
+#Finalise heatmap
+sphingo_heatmap_plot <- ggplot(
+  sphingo_heatmap,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+
+  geom_point(
+    data = subset(
+      sphingo_heatmap,
+      Significant
+    ),
+    shape = 21,
+    size = 1.7,
+    stroke = 0.2,
+    fill = "black"
+  ) +
+
+  facet_grid(
+    rows = vars(Group),
+    scales = "free_y",
+    space = "free_y",
+    switch = "y"
+  ) +
+
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "TGFβ1 versus untreated within each genotype. Black dot: adjusted p < 0.05."
+  ) +
+
+  theme_classic(base_size = 11) +
+
+  theme(
+    axis.text.x = element_text(
+      face = "bold",
+      colour = "black"
+    ),
+
+    axis.text.y = element_text(
+      size = 8,
+      colour = "black"
+    ),
+
+    axis.ticks = element_blank(),
+
+    strip.placement = "outside",
+
+    strip.background = element_rect(
+      fill = "grey92",
+      colour = "grey70"
+    ),
+
+    strip.text.y.left = element_text(
+      angle = 0,
+      face = "bold",
+      size = 8,
+      hjust = 1
+    ),
+
+    panel.spacing.y = grid::unit(
+      0.15,
+      "lines"
+    ),
+
+    legend.position = "right"
+  )
+
+sphingo_heatmap_plot
+
+```
+
+
+## 17. Phospholipids table and heatmap
+```{r phospholipid gene analysis}
+phospholipid_genes <- c(
+  "Lpin1",
+  "Lpin2",
+
+  "Cds1",
+  "Cds2",
+
+  "Cdipt",
+
+  "Chka",
+  "Chkb",
+  "Pcyt1a",
+  "Pcyt1b",
+  "Chpt1",
+  "Cept1",
+
+  "Etnk1",
+  "Etnk2",
+  "Pcyt2",
+  "Selenoi",     # formerly Ept1
+  "Pisd",
+
+  "Ptdss1",
+  "Ptdss2",
+
+  "Pgs1",
+  "Ptpmt1",
+  "Crls1",
+  "Taz",
+
+  "Pld3",
+  "Abhd6",
+
+  "Lpcat1",
+  "Lpcat2",
+  "Lpcat3",
+  "Lpcat4",
+
+  "Pla2g4a",
+  "Pla2g4c",
+  "Pla2g6",
+  "Pla2g15",
+  "Pnpla8",
+
+  "Lpgat1",
+  "Lpgat2",
+  "Lpiat1",
+
+  "Pld1",
+  "Pld2",
+  "Dgka",
+  "Dgkb",
+  "Dgkg"
+)
+
+# Building the gene level result table
+WT_phospho <- as.data.frame(res_TGF_WT) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "WT",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+Phe_phospho <- as.data.frame(res_TGF_Phe) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "Phe508del",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+KO_phospho <- as.data.frame(res_TGF_KO) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "CFTR-KO",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+phospho_results <- bind_rows(
+  WT_phospho,
+  Phe_phospho,
+  KO_phospho
+) |>
+  filter(Gene %in% phospholipid_genes)
+
+# Define the genes in a logical order, ie by pathway
+phospholipid_gene_order <- c(
+  "Lpin1",
+  "Lpin2",
+
+  "Cds1",
+  "Cds2",
+
+  "Cdipt",
+
+  "Chka",
+  "Chkb",
+  "Pcyt1a",
+  "Pcyt1b",
+  "Chpt1",
+  "Cept1",
+
+  "Etnk1",
+  "Etnk2",
+  "Pcyt2",
+  "Selenoi",     # formerly Ept1
+  "Pisd",
+
+  "Ptdss1",
+  "Ptdss2",
+
+  "Pgs1",
+  "Ptpmt1",
+  "Crls1",
+  "Taz",
+
+  "Pld3",
+  "Abhd6",
+
+  "Lpcat1",
+  "Lpcat2",
+  "Lpcat3",
+  "Lpcat4",
+
+  "Pla2g4a",
+  "Pla2g4c",
+  "Pla2g6",
+  "Pla2g15",
+  "Pnpla8",
+
+  "Lpgat1",
+  "Lpgat2",
+  "Lpiat1",
+
+  "Pld1",
+  "Pld2",
+  "Dgka",
+  "Dgkb",
+  "Dgkg"
+)
+
+#Prepare heatmap data
+phospho_heatmap <- phospho_results |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c("WT", "Phe508del", "CFTR-KO")
+    ),
+    Gene = factor(
+      Gene,
+      levels = rev(phospholipid_gene_order)
+    ),
+    Significant = !is.na(padj) & padj < 0.05
+  )
+
+#Plot the heatmap
+phospho_heatmap_plot <- ggplot(
+  phospho_heatmap,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = subset(
+      phospho_heatmap,
+      Significant
+    ),
+    shape = 21,
+    size = 1.6,
+    fill = "black"
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "Black dot indicates gene-level FDR < 0.05"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.x = element_text(face = "bold"),
+    axis.text.y = element_text(size = 8),
+    axis.ticks = element_blank(),
+    legend.position = "right"
+  )
+
+phospho_heatmap_plot
+
+
+# Create gene annotations for heatmap
+phospholipid_annotation <- tibble::tribble(
+  ~Gene,      ~Group,
+
+   "Lpin1",    "PA → DAG",
+  "Lpin2",    "PA → DAG",
+
+  "Cds1",     "PA → CDP-DAG",
+  "Cds2",     "PA → CDP-DAG",
+
+  "Cdipt",    "Phosphatidylinositol synthesis",
+
+  "Chka",     "Phosphatidylcholine synthesis",
+  "Chkb",     "Phosphatidylcholine synthesis",
+  "Pcyt1a",   "Phosphatidylcholine synthesis",
+  "Pcyt1b",   "Phosphatidylcholine synthesis",
+  "Chpt1",    "Phosphatidylcholine synthesis",
+  "Cept1",    "Phosphatidylcholine synthesis",
+
+  "Etnk1",    "Phosphatidylethanolamine synthesis",
+  "Etnk2",    "Phosphatidylethanolamine synthesis",
+  "Pcyt2",    "Phosphatidylethanolamine synthesis",
+  "Selenoi",  "Phosphatidylethanolamine synthesis",
+  "Pisd",     "Phosphatidylethanolamine synthesis",
+
+  "Ptdss1",   "Phosphatidylserine metabolism",
+  "Ptdss2",   "Phosphatidylserine metabolism",
+
+  "Pgs1",     "PG/Cardiolipin synthesis",
+  "Ptpmt1",   "PG/Cardiolipin synthesis",
+  "Crls1",    "PG/Cardiolipin synthesis",
+  "Taz",      "PG/Cardiolipin synthesis",
+
+  "Pld3",     "BMP metabolism",
+  "Abhd6",    "BMP metabolism",
+
+  "Lpcat1",   "Phospholipid remodelling",
+  "Lpcat2",   "Phospholipid remodelling",
+  "Lpcat3",   "Phospholipid remodelling",
+  "Lpcat4",   "Phospholipid remodelling",
+
+  "Pla2g4a",  "Phospholipases",
+  "Pla2g4c",  "Phospholipases",
+  "Pla2g6",   "Phospholipases",
+  "Pla2g15",  "Phospholipases",
+  "Pnpla8",   "Phospholipases",
+
+  "Lpgat1",   "Lysophospholipid metabolism",
+  "Lpgat2",   "Lysophospholipid metabolism",
+  "Lpiat1",   "Lysophospholipid metabolism",
+
+  "Pld1",     "Phospholipid degradation",
+  "Pld2",     "Phospholipid degradation",
+  "Dgka",     "Phospholipid degradation",
+  "Dgkb",     "Phospholipid degradation",
+  "Dgkg",     "Phospholipid degradation"
+)
+
+#Set the group order
+phospholipid_group_order <- c(
+ "PA → DAG",
+  "PA → CDP-DAG",
+  "Phosphatidylinositol synthesis",
+  "Phosphatidylcholine synthesis",
+  "Phosphatidylethanolamine synthesis",
+  "Phosphatidylserine metabolism",
+  "PG/Cardiolipin synthesis",
+  "BMP metabolism",
+  "Phospholipid remodelling",
+  "Phospholipases",
+  "Lysophospholipid metabolism",
+  "Phospholipid degradation"
+)
+
+#Set the gene order
+phospholipid_gene_order <- c(
+  "Lpin1",
+  "Lpin2",
+
+  "Cds1",
+  "Cds2",
+
+  "Cdipt",
+
+  "Chka",
+  "Chkb",
+  "Pcyt1a",
+  "Pcyt1b",
+  "Chpt1",
+  "Cept1",
+
+  "Etnk1",
+  "Etnk2",
+  "Pcyt2",
+  "Selenoi",     # formerly Ept1
+  "Pisd",
+
+  "Ptdss1",
+  "Ptdss2",
+
+  "Pgs1",
+  "Ptpmt1",
+  "Crls1",
+  "Taz",
+
+  "Pld3",
+  "Abhd6",
+
+  "Lpcat1",
+  "Lpcat2",
+  "Lpcat3",
+  "Lpcat4",
+
+  "Pla2g4a",
+  "Pla2g4c",
+  "Pla2g6",
+  "Pla2g15",
+  "Pnpla8",
+
+  "Lpgat1",
+  "Lpgat2",
+  "Lpiat1",
+
+  "Pld1",
+  "Pld2",
+  "Dgka",
+  "Dgkb",
+  "Dgkg"
+)
+
+#Join the annotation data to the heatmap data
+phospho_heatmap <- phospho_results |>
+  filter(Gene %in% phospholipid_gene_order) |>
+  left_join(
+    phospholipid_annotation,
+    by = "Gene"
+  ) |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c("WT", "Phe508del", "CFTR-KO")
+    ),
+
+    Group = factor(
+      Group,
+      levels = phospholipid_group_order
+    ),
+
+    Gene = factor(
+      Gene,
+      levels = rev(phospholipid_gene_order)
+    ),
+
+    Significant = !is.na(padj) & padj < 0.05
+  )
+
+#Finalise heatmap
+phospho_heatmap_plot <- ggplot(
+  phospho_heatmap,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+
+  geom_point(
+    data = subset(
+      phospho_heatmap,
+      Significant
+    ),
+    shape = 21,
+    size = 1.7,
+    stroke = 0.2,
+    fill = "black"
+  ) +
+
+  facet_grid(
+    rows = vars(Group),
+    scales = "free_y",
+    space = "free_y",
+    switch = "y"
+  ) +
+
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "TGFβ1 versus untreated within each genotype. Black dot: adjusted p < 0.05."
+  ) +
+
+  theme_classic(base_size = 11) +
+
+  theme(
+    axis.text.x = element_text(
+      face = "bold",
+      colour = "black"
+    ),
+
+    axis.text.y = element_text(
+      size = 8,
+      colour = "black"
+    ),
+
+    axis.ticks = element_blank(),
+
+    strip.placement = "outside",
+
+    strip.background = element_rect(
+      fill = "grey92",
+      colour = "grey70"
+    ),
+
+    strip.text.y.left = element_text(
+      angle = 0,
+      face = "bold",
+      size = 8,
+      hjust = 1
+    ),
+
+    panel.spacing.y = grid::unit(
+      0.15,
+      "lines"
+    ),
+
+    legend.position = "right"
+  )
+
+phospho_heatmap_plot
+
+```
+
+## 18. Cholesterol table and heatmap
+```{r cholesterol gene analysis}
+cholesterol_genes <- c(
+   # Biosynthesis
+  "Hmgcs1",
+  "Hmgcr",
+  "Mvk",
+  "Pmvk",
+  "Mvd",
+  "Idi1",
+  "Fdps",
+  "Fdft1",
+  "Sqle",
+  "Lss",
+  "Cyp51",
+  "Msmo1",
+  "Nsdhl",
+  "Hsd17b7",
+  "Dhcr24",
+  "Sc5d",
+  "Dhcr7",
+
+  # Uptake
+  "Ldlr",
+  "Scarb1",
+
+  # Intracellular transport
+  "Npc1",
+  "Npc2",
+  "Stard3",
+  "Osbpl1a",
+  "Osbpl2",
+  "Osbpl8",
+
+  # Efflux
+  "Abca1",
+  "Abcg1",
+  "Apoe",
+
+  # Esterification
+  "Soat1",
+  "Soat2",
+  "Nceh1",
+  "Lipa",
+
+  # Regulation
+  "Srebf1",
+  "Srebf2",
+  "Scap",
+  "Insig1",
+  "Insig2",
+  "Nr1h3",
+  "Nr1h2"
+)
+
+# Building the gene level result table
+WT_cholesterol <- as.data.frame(res_TGF_WT) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "WT",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+Phe_cholesterol <- as.data.frame(res_TGF_Phe) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "Phe508del",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+KO_cholesterol <- as.data.frame(res_TGF_KO) |>
+  tibble::rownames_to_column("Gene") |>
+  transmute(
+    Gene,
+    Genotype = "CFTR-KO",
+    log2FC = log2FoldChange,
+    padj
+  )
+
+cholesterol_results <- bind_rows(
+  WT_cholesterol,
+  Phe_cholesterol,
+  KO_cholesterol
+) |>
+  filter(Gene %in% cholesterol_genes)
+
+# Define the genes in a logical order, ie by pathway
+cholesterol_gene_order <- c(
+   # Biosynthesis
+  "Hmgcs1",
+  "Hmgcr",
+  "Mvk",
+  "Pmvk",
+  "Mvd",
+  "Idi1",
+  "Fdps",
+  "Fdft1",
+  "Sqle",
+  "Lss",
+  "Cyp51",
+  "Msmo1",
+  "Nsdhl",
+  "Hsd17b7",
+  "Dhcr24",
+  "Sc5d",
+  "Dhcr7",
+
+  # Uptake
+  "Ldlr",
+  "Scarb1",
+
+  # Intracellular transport
+  "Npc1",
+  "Npc2",
+  "Stard3",
+  "Osbpl1a",
+  "Osbpl2",
+  "Osbpl8",
+
+  # Efflux
+  "Abca1",
+  "Abcg1",
+  "Apoe",
+
+  # Esterification
+  "Soat1",
+  "Soat2",
+  "Nceh1",
+  "Lipa",
+
+  # Regulation
+  "Srebf1",
+  "Srebf2",
+  "Scap",
+  "Insig1",
+  "Insig2",
+  "Nr1h3",
+  "Nr1h2"
+)
+
+#Prepare heatmap data
+cholesterol_heatmap <- cholesterol_results |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c("WT", "Phe508del", "CFTR-KO")
+    ),
+    Gene = factor(
+      Gene,
+      levels = rev(cholesterol_gene_order)
+    ),
+    Significant = !is.na(padj) & padj < 0.05
+  )
+
+#Plot the heatmap
+cholesterol_heatmap_plot <- ggplot(
+  cholesterol_heatmap,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = subset(
+      cholesterol_heatmap,
+      Significant
+    ),
+    shape = 21,
+    size = 1.6,
+    fill = "black"
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "Black dot indicates gene-level FDR < 0.05"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.x = element_text(face = "bold"),
+    axis.text.y = element_text(size = 8),
+    axis.ticks = element_blank(),
+    legend.position = "right"
+  )
+
+cholesterol_heatmap_plot
+
+
+# Create gene annotations for heatmap
+cholesterol_annotation <- tibble::tribble(
+  ~Gene,      ~Group,
+
+   "Hmgcs1",   "Biosynthesis",
+  "Hmgcr",    "Biosynthesis",
+  "Mvk",      "Biosynthesis",
+  "Pmvk",     "Biosynthesis",
+  "Mvd",      "Biosynthesis",
+  "Idi1",     "Biosynthesis",
+  "Fdps",     "Biosynthesis",
+  "Fdft1",    "Biosynthesis",
+  "Sqle",     "Biosynthesis",
+  "Lss",      "Biosynthesis",
+  "Cyp51",    "Biosynthesis",
+  "Msmo1",    "Biosynthesis",
+  "Nsdhl",    "Biosynthesis",
+  "Hsd17b7",  "Biosynthesis",
+  "Dhcr24",   "Biosynthesis",
+  "Sc5d",     "Biosynthesis",
+  "Dhcr7",    "Biosynthesis",
+
+  "Ldlr",     "Uptake",
+  "Scarb1",   "Uptake",
+
+  "Npc1",     "Intracellular transport",
+  "Npc2",     "Intracellular transport",
+  "Stard3",   "Intracellular transport",
+  "Osbpl1a",  "Intracellular transport",
+  "Osbpl2",   "Intracellular transport",
+  "Osbpl8",   "Intracellular transport",
+
+  "Abca1",    "Efflux",
+  "Abcg1",    "Efflux",
+  "Apoe",     "Efflux",
+
+  "Soat1",    "Esterification / hydrolysis",
+  "Soat2",    "Esterification / hydrolysis",
+  "Nceh1",    "Esterification / hydrolysis",
+  "Lipa",     "Esterification / hydrolysis",
+
+  "Srebf1",   "Regulation",
+  "Srebf2",   "Regulation",
+  "Scap",     "Regulation",
+  "Insig1",   "Regulation",
+  "Insig2",   "Regulation",
+  "Nr1h3",    "Regulation",
+  "Nr1h2",    "Regulation"
+)
+
+#Set the group order
+cholesterol_group_order <- c(
+  "Biosynthesis",
+  "Uptake",
+  "Intracellular transport",
+  "Efflux",
+  "Esterification / hydrolysis",
+  "Regulation"
+)
+
+#Set the gene order
+cholesterol_gene_order <- c(
+ # Biosynthesis
+  "Hmgcs1",
+  "Hmgcr",
+  "Mvk",
+  "Pmvk",
+  "Mvd",
+  "Idi1",
+  "Fdps",
+  "Fdft1",
+  "Sqle",
+  "Lss",
+  "Cyp51",
+  "Msmo1",
+  "Nsdhl",
+  "Hsd17b7",
+  "Dhcr24",
+  "Sc5d",
+  "Dhcr7",
+
+  # Uptake
+  "Ldlr",
+  "Scarb1",
+
+  # Intracellular transport
+  "Npc1",
+  "Npc2",
+  "Stard3",
+  "Osbpl1a",
+  "Osbpl2",
+  "Osbpl8",
+
+  # Efflux
+  "Abca1",
+  "Abcg1",
+  "Apoe",
+
+  # Esterification
+  "Soat1",
+  "Soat2",
+  "Nceh1",
+  "Lipa",
+
+  # Regulation
+  "Srebf1",
+  "Srebf2",
+  "Scap",
+  "Insig1",
+  "Insig2",
+  "Nr1h3",
+  "Nr1h2"
+)
+
+#Join the annotation data to the heatmap data
+cholesterol_heatmap <- cholesterol_results |>
+  filter(Gene %in% cholesterol_gene_order) |>
+  left_join(
+    cholesterol_annotation,
+    by = "Gene"
+  ) |>
+  mutate(
+    Genotype = factor(
+      Genotype,
+      levels = c("WT", "Phe508del", "CFTR-KO")
+    ),
+
+    Group = factor(
+      Group,
+      levels = cholesterol_group_order
+    ),
+
+    Gene = factor(
+      Gene,
+      levels = rev(cholesterol_gene_order)
+    ),
+
+    Significant = !is.na(padj) & padj < 0.05
+  )
+
+#Finalise heatmap
+cholesterol_heatmap_plot <- ggplot(
+  cholesterol_heatmap,
+  aes(
+    x = Genotype,
+    y = Gene,
+    fill = log2FC
+  )
+) +
+  geom_tile(
+    colour = "white",
+    linewidth = 0.5
+  ) +
+
+  geom_point(
+    data = subset(
+      cholesterol_heatmap,
+      Significant
+    ),
+    shape = 21,
+    size = 1.7,
+    stroke = 0.2,
+    fill = "black"
+  ) +
+
+  facet_grid(
+    rows = vars(Group),
+    scales = "free_y",
+    space = "free_y",
+    switch = "y"
+  ) +
+
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = expression(log[2] * "FC")
+  ) +
+
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "TGFβ1 versus untreated within each genotype. Black dot: adjusted p < 0.05."
+  ) +
+
+  theme_classic(base_size = 11) +
+
+  theme(
+    axis.text.x = element_text(
+      face = "bold",
+      colour = "black"
+    ),
+
+    axis.text.y = element_text(
+      size = 8,
+      colour = "black"
+    ),
+
+    axis.ticks = element_blank(),
+
+    strip.placement = "outside",
+
+    strip.background = element_rect(
+      fill = "grey92",
+      colour = "grey70"
+    ),
+
+    strip.text.y.left = element_text(
+      angle = 0,
+      face = "bold",
+      size = 8,
+      hjust = 1
+    ),
+
+    panel.spacing.y = grid::unit(
+      0.15,
+      "lines"
+    ),
+
+    legend.position = "right"
+  )
+
+cholesterol_heatmap_plot
+
+```
